@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -38,7 +39,8 @@ ZAHLEN = {  # Einstellung: (Typ, Minimum, Maximum)
     "einsatz_limit_usd": (float, 0, 10_000_000), "kapital_usd": (float, 0, 1_000_000_000),
     "labor_funding_tage": (int, 60, 1500), "invest_monatlich_usd": (float, 0, 100_000_000),
     "invest_max_pro_strategie_prozent": (float, 10, 100), "invest_funding_max_prozent": (float, 0, 100),
-    "invest_min_live_tage": (int, 0, 365)}
+    "invest_min_live_tage": (int, 0, 365), "hebel": (float, 1, 50), "invest_hebel": (float, 1, 50),
+    "tagesziel_usd": (float, 0, 10_000_000)}
 
 
 # ------------------------------------------------------------------ Daten
@@ -71,6 +73,8 @@ def speichere_einstellungen(neu):
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(neu["backtest_start"])):
             raise ValueError("Backtest-Start: Format JJJJ-MM-TT, z. B. 2005-01-01.")
         cfg["backtest_start"] = str(neu["backtest_start"])
+    if "invest_hebel_ohne_freigabe" in neu:
+        cfg["invest_hebel_ohne_freigabe"] = neu["invest_hebel_ohne_freigabe"] is True or str(neu["invest_hebel_ohne_freigabe"]).lower() == "true"
     if "hintergrund" in neu:
         cfg["hintergrund"] = neu["hintergrund"] is True or str(neu["hintergrund"]).lower() == "true"
     if "handelsplatz" in neu:
@@ -205,6 +209,7 @@ def labor_arbeit():
         cfg = bot.lade_einstellungen()
         syms = cfg["labor_universum"]
         LABOR["text"] = "Lade Kurse …"
+        strategien.lade_max_hebel()
         ohlcv = strategien.lade_ohlcv(syms, cfg["labor_start"])
         if not ohlcv:
             raise ValueError("Keine Kursdaten erhalten. Symbole und Internetverbindung prüfen.")
@@ -254,6 +259,39 @@ def labor_ergebnis():
         return json.loads(LABOR_DATEI.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+CHART_CACHE = {}
+
+
+def daten_chart(query):
+    """Kerzen fuer den Chart. Parameter: coin, iv (1m..1d), n (Anzahl). Kurz zwischengespeichert (3 s)."""
+    coin = (query.get("coin") or ["BTC"])[0]
+    iv = (query.get("iv") or ["15m"])[0]
+    if not re.fullmatch(r"[A-Za-z0-9]{1,12}", coin) or iv not in strategien.INTERVALLE:
+        raise ValueError("Ungültiger Coin oder Zeitraum.")
+    try:
+        n = max(50, min(1000, int((query.get("n") or ["300"])[0])))
+    except ValueError:
+        n = 300
+    schluessel = (coin, iv, n)
+    alt = CHART_CACHE.get(schluessel)
+    if alt and time.time() - alt[0] < 3:
+        kerzen = alt[1]
+    else:
+        kerzen = strategien.lade_kerzen_iv(coin, iv, n)
+        CHART_CACHE[schluessel] = (time.time(), kerzen)
+        if len(CHART_CACHE) > 60:
+            CHART_CACHE.clear()
+    return {"coin": coin, "iv": iv, "kerzen": kerzen, "marker": ENGINE.markierungen(coin),
+            "preis": ENGINE.preise.get(coin)}
+
+
+def daten_chart_coins():
+    cfg = bot.lade_einstellungen()
+    erst = [strategien.coin_aus_symbol(s) for s in cfg["labor_universum"]]
+    alle = strategien.hl_coins()
+    return {"coins": erst + sorted(c for c in alle if c not in erst), "intervalle": list(strategien.INTERVALLE)}
 
 
 def daten_testing():
@@ -550,6 +588,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.host_ok():
             return self.senden("verboten", 403, "text/plain")
         pfad = self.path.split("?")[0]
+        query = urllib.parse.parse_qs(self.path.partition("?")[2])
         if SERVER and pfad == "/login":
             return self.senden(login_seite(), 200, "text/html")
         if not self.angemeldet():
@@ -563,6 +602,13 @@ class Handler(BaseHTTPRequestHandler):
                   "/api/einstellungen": daten_einstellungen, "/api/log": daten_log, "/api/ping": ping,
                   "/api/kapital": daten_kapital, "/api/labor": daten_labor,
                   "/api/testing": daten_testing, "/api/investing": daten_investing}
+        if pfad == "/api/chart":
+            try:
+                return self.senden(daten_chart(query))
+            except Exception as e:
+                return self.senden({"fehler": str(e)}, 400)
+        if pfad == "/api/chart/coins":
+            return self.senden(daten_chart_coins())
         if pfad not in routen:
             return self.senden({"fehler": "nicht gefunden"}, 404)
         try:
@@ -663,11 +709,35 @@ body::before{content:"";position:fixed;inset:0;border:5px solid var(--modus);poi
     <pre id="konsole">Noch keine Aktion ausgeführt.</pre></div>
 </section>
 
+<section class="sec" id="s-charts">
+  <div class="card"><b>Charts</b> <span class="mu">live von Hyperliquid, alle Perp-Märkte. Ziehen verschiebt, Mausrad oder zwei Finger zoomen, Maus oder Finger drauf zeigt die Werte.</span>
+    <div class="f"><div><label>Markt</label><select id="ch-coin" onchange="chLaden(true)"></select></div>
+    <div><label>Dauer einer Kerze</label><select id="ch-iv" onchange="chLaden(true)"><option>1m</option><option>5m</option><option selected>15m</option><option>1h</option><option>4h</option><option>1d</option></select></div>
+    <div><label>Darstellung</label><select id="ch-typ" onchange="chZeichnen()"><option value="k">Kerzen</option><option value="l">Linie</option></select></div></div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px 16px;margin:10px 0;color:var(--tx)">
+      <label><input type="checkbox" id="ch-vol" checked onchange="chZeichnen()" style="width:auto"> Volumen</label>
+      <label><input type="checkbox" id="ch-ema" onchange="chZeichnen()" style="width:auto"> EMA 20 / 50</label>
+      <label><input type="checkbox" id="ch-bb" onchange="chZeichnen()" style="width:auto"> Bollinger</label>
+      <label><input type="checkbox" id="ch-rsi" onchange="chZeichnen()" style="width:auto"> RSI</label>
+      <label><input type="checkbox" id="ch-mk" checked onchange="chZeichnen()" style="width:auto"> Trades des Bots</label></div>
+    <div class="k" id="ch-kopf"></div>
+    <canvas id="ch-cv" style="width:100%;height:460px;touch-action:none;margin-top:8px"></canvas>
+    <div class="row"><button class="btn" onclick="chZoom(1.3)">Zoom +</button><button class="btn" onclick="chZoom(1/1.3)">Zoom −</button><button class="btn" onclick="chEnde()">Zum aktuellen Kurs</button></div>
+    <div id="ch-info" class="mu"></div>
+    <p class="mu">Marker: grünes Dreieck = Kauf, rotes Dreieck = Verkauf, schwarzer Kreis L = Liquidation (nur Trades aus Testing und Investing in diesem Markt).</p></div>
+</section>
+
 <section class="sec" id="s-live">
   <div class="card"><b>Live-Test: alle Strategien gleichzeitig</b>
     <p class="mu">Jede Strategie bekommt ihr eigenes virtuelles Konto mit demselben Startkapital und handelt mit Live-Kursen von Hyperliquid. Entschieden wird einmal täglich nach Tagesschluss (UTC), die Kurse unten aktualisieren sich alle 15 Sekunden. Läuft, solange dieses Programm offen ist; beim nächsten Start geht es weiter.</p>
     <div class="k" id="lv-preise"></div>
-    <div class="f"><div><label>Startkapital pro Strategie (virtuell, USD)</label><input id="lv-kap" type="number" min="1" step="100"></div></div>
+    <div class="f"><div><label>Startkapital pro Strategie (virtuell, USD)</label><input id="lv-kap" type="number" min="1" step="100"></div>
+    <div><label>Tagesziel (USD pro Tag, optional)</label><input id="lv-ziel" type="number" min="0" step="5" oninput="zielSpeichern()"></div></div>
+    <div id="lv-zielinfo" class="mu"></div>
+    <div style="margin:10px 0"><label>Hebel (gilt für neue Einstiege der 5 Richtungsstrategien): <b id="lv-hv">1x</b></label>
+      <input id="lv-hebel" type="range" min="1" max="50" step="1" value="1" oninput="hebelAnz('lv-hebel','lv-hv','lv-hw')" onchange="hebelSpeichern('hebel','lv-hebel')" style="width:100%">
+      <div id="lv-hw" class="mu"></div>
+      <div class="mu">Buy &amp; Hold und Funding Arbitrage laufen immer ohne Hebel als Vergleich. Pro Coin gilt höchstens der Börsen-Maximalhebel (BTC meist 40x, ETH 25x, SOL 20x, wird von Hyperliquid abgefragt).</div></div>
     <div class="row"><button class="btn p" onclick="lvStart()">Start / Fortsetzen</button><button class="btn" onclick="lvStop()">Stopp</button><button class="btn d" onclick="lvReset()">Zurücksetzen</button></div>
     <div id="lv-status" class="mu" style="margin-top:8px"></div></div>
   <div id="lv-out"></div>
@@ -685,6 +755,11 @@ body::before{content:"";position:fixed;inset:0;border:5px solid var(--modus);poi
     <div class="f"><div><label>Höchstens pro Strategie (%)</label><input id="iv-cap" type="number" min="10" max="100"></div>
     <div><label>Höchstens Funding Arbitrage (%)</label><input id="iv-fcap" type="number" min="0" max="100"></div>
     <div><label>Live-Test zählt ab (Tage)</label><input id="iv-tage" type="number" min="0" max="365"></div></div>
+    <div style="margin:10px 0"><label>Hebel im Investing (Wunsch): <b id="iv-hv">1x</b></label>
+      <input id="iv-hebel" type="range" min="1" max="50" step="1" value="1" oninput="hebelAnz('iv-hebel','iv-hv','iv-hw')" style="width:100%">
+      <div id="iv-hw" class="mu"></div>
+      <label style="display:flex;gap:8px;align-items:center;color:var(--tx);margin-top:6px"><input type="checkbox" id="iv-ohne" style="width:auto"> Hebel auch ohne Backtest-Freigabe erlauben (eigene Verantwortung)</label>
+      <div class="mu">Standard: Eine Strategie bekommt höchstens den Hebel, bei dem sie im Backtest stabil im Plus war und keine einzige Liquidation hatte. Darüber bleibt sie auf der freigegebenen Stufe. Die Häkchen-Option hebt diese Grenze auf.</div></div>
     <div class="row"><button class="btn p" onclick="ivRegeln()">Speichern</button></div><div id="iv-msg2" class="mu"></div></div>
 </section>
 
@@ -756,7 +831,7 @@ const pc=n=>`<span class="${n>=0?"g":"r"}">${n>=0?"+":""}${num(n)} %</span>`;
 async function api(p,b){const r=await fetch(p,b?{method:"POST",headers:{"Content-Type":"application/json","X-Token":T},body:JSON.stringify(b)}:{});
   if(r.status===401){location.href="/login";throw new Error("Bitte neu anmelden.")}
   const j=await r.json();if(!r.ok||j.fehler)throw new Error(j.fehler||"Fehler");return j}
-const tabs=[["live","Live-Test","testing"],["labor","Strategie-Labor","testing"],["uebersicht","ETF-Bot (Alpaca)","testing"],["risiko","ETF Einsatz &amp; Risiko","testing"],["signale","ETF Signale","testing"],["backtest","ETF Backtest","testing"],["plan","Plan &amp; Einzahlung","investing"],["auftraege","Positionen &amp; Aufträge","investing"],["einstellungen","Einstellungen","both"],["protokoll","Protokoll","both"]];
+const tabs=[["live","Live-Test","testing"],["labor","Strategie-Labor","testing"],["uebersicht","ETF-Bot (Alpaca)","testing"],["risiko","ETF Einsatz &amp; Risiko","testing"],["signale","ETF Signale","testing"],["backtest","ETF Backtest","testing"],["plan","Plan &amp; Einzahlung","investing"],["auftraege","Positionen &amp; Aufträge","investing"],["charts","Charts","both"],["einstellungen","Einstellungen","both"],["protokoll","Protokoll","both"]];
 let MODUL="testing",AKT="live";try{MODUL=localStorage.getItem("modul")||"testing"}catch(e){}
 function setModul(m){MODUL=m;try{localStorage.setItem("modul",m)}catch(e){}
   document.body.dataset.modul=m;
@@ -791,7 +866,8 @@ async function load(n){try{
   if(n==="einstellungen"){const c=await api("/api/einstellungen");
     $("platz").value=c.handelsplatz;$("hg").checked=!!c.hintergrund;$("k-man").value=c.kapital_usd||"";$("k-hl").value=c.hl_adresse||"";$("form").innerHTML=F.map(f=>`<div><label>${f[1]}</label><input id="f-${f[0]}" value="${esc(c[f[0]])}"></div>`).join("")}
   if(n==="labor")await laborLaden();
-  if(n==="live"){const c=await api("/api/einstellungen");if(!$("lv-kap").value)$("lv-kap").value=c.kapital_usd>0?c.kapital_usd:10000;await lvLaden()}
+  if(n==="charts"){chPtr();await chInit();return}
+  if(n==="live"){const c=await api("/api/einstellungen");if(!$("lv-kap").value)$("lv-kap").value=c.kapital_usd>0?c.kapital_usd:10000;$("lv-hebel").value=c.hebel||1;hebelAnz("lv-hebel","lv-hv","lv-hw");if(!$("lv-ziel").value)$("lv-ziel").value=c.tagesziel_usd>0?c.tagesziel_usd:"";await lvLaden()}
   if(n==="plan"||n==="auftraege")await ivLaden();
   if(n==="protokoll")$("log").textContent=(await api("/api/log")).text;
 }catch(e){const m={uebersicht:"konto",signale:"sig",backtest:"bt"}[n];if(m)$(m).innerHTML=`<span class="r">${esc(e.message)}</span>`}}
@@ -828,6 +904,19 @@ function laborZeigen(j){clearTimeout(LT);
   if(j.ergebnis)laborRender(j.ergebnis);else if(!j.laeuft)$("l-out").innerHTML='<div class="card mu">Noch kein Vergleich berechnet.</div>'}
 async function laborStart(){try{await api("/api/einstellungen",{labor_kosten:$("l-kosten").value,labor_universum:$("l-sym").value});
   await api("/api/labor/start",{});laborZeigen(await api("/api/labor"))}catch(e){$("l-status").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
+function hebelKarte(e){
+  const R=e.zeilen.filter(z=>z.hebel_tabelle&&z.hebel_tabelle.length);if(!R.length)return"";
+  const st=R[0].hebel_tabelle.map(h=>h.hebel);
+  const zelle=h=>`<td style="white-space:nowrap" class="${h.frei?"g":(h.liq>0?"r":"")}">${pc(h.cagr)}<div class="mu">Rückgang ${num(h.dd,0)} %${h.hebel>1?" · Liq. "+h.liq:""}${h.frei?" ✔":""}</div></td>`;
+  const rows=R.map(z=>`<tr><td><b>${esc(z.name)}</b></td>${z.hebel_tabelle.map(zelle).join("")}</tr>`).join("");
+  const mh=Object.entries(e.max_hebel||{}).map(([c,v])=>esc(c)+" "+num(v,0)+"x").join(", ");
+  return `<div class="card"><b>Hebel-Vergleich (Backtest)</b> <span class="mu">Rendite p. a. · größter Rückgang · Liquidationen (Anzahl) · ✔ = stabil, im Plus und ohne Liquidation (Grundlage der Freigabe im Investing)</span>
+  <table style="margin-top:8px"><tr><th>Strategie</th>${st.map(h=>`<th>${h}x</th>`).join("")}</tr>${rows}</table>
+  <p class="mu">Gerechnet je Coin mit Tagestief als Liquidationsprüfung (Wartungsmargin = 1/(2 × Maximalhebel), isoliertes Margin, bei Liquidation ist die Margin dieser Position weg), Perp-Gebühren und Funding. Höhere Stufen als der Börsen-Maximalhebel (${esc(mh)}) werden pro Coin auf diesen gekappt. Vereinfachungen: tägliche Entscheidungen, Tagestief statt Minutenkurse, gleiche Gewichtung je Coin. Reale Liquidationen können früher und teurer ausfallen.</p></div>`}
+function hebelAnz(id,anz,hinw){const v=+$(id).value;$(anz).textContent=v+"x";
+  const w=v>=20?`Bei ${v}x reicht ein Kursrückgang von etwa ${num(100/v*0.9,1)} % gegen dich zur Liquidation: die eingesetzte Summe dieser Position ist dann weg.`:(v>1?`Bei ${v}x liegt die Liquidation grob bei einem Rückgang von ${num(100/v*0.9,0)} %.`:"Ohne Hebel (Spot).");
+  $(hinw).textContent=w}
+async function hebelSpeichern(key,id){try{await api("/api/einstellungen",{[key]:$(id).value})}catch(e){alert(e.message)}}
 function laborRender(e){
   const col=["#6b7280","#2563eb","#16a34a","#d97706","#9333ea","#db2777","#0891b2","#dc2626"],farbe={};e.zeilen.forEach((z,i)=>farbe[z.name]=col[i%col.length]);
   const Z=[...e.zeilen].sort((a,b)=>((a.typ==="neutral")-(b.typ==="neutral"))||((b.score==null?-99:b.score)-(a.score==null?-99:a.score)));let rang=0;
@@ -841,27 +930,93 @@ function laborRender(e){
   <div class="card"><b>Vergleich</b> <span class="mu">Zeitraum ${esc(e.zeitraum[0])} bis ${esc(e.zeitraum[1])} · ${esc(e.kostenmodell)} · Endwert bei ${usd(e.basis)} Startkapital${e.kapital_gesetzt?"":" (Beispiel, dein Kapital ist nicht gesetzt)"}</span>
   <table style="margin-top:8px"><tr><th>#</th><th>Strategie</th><th>p. a.</th><th>Sharpe</th><th>Max. Rückgang</th><th>Trades</th><th>Treffer</th><th>Gebühren p. a.</th><th>Stabil</th><th>Endwert</th><th>p. a. mit Phantom-Swap</th></tr>${rows}</table>
   <p class="mu">Rang nach dem schwächeren Sharpe der beiden Zeithälften (stabil vor spektakulär). Funding Arbitrage ist marktneutral und steht ohne Rang am Ende: Der Sharpe ist dort nicht aussagekräftig. Stand ${esc(e.erstellt)}.</p></div>
+  ${hebelKarte(e)}
   <div class="card"><b>Kapitalverlauf</b><svg viewBox="0 0 400 220" style="width:100%;margin-top:8px"><text x="2" y="14" font-size="8" fill="gray">${usd(Math.exp(hi))}</text><text x="2" y="200" font-size="8" fill="gray">${usd(Math.exp(lo))}</text>
   ${keys.map(k=>line(e.kurven[k],farbe[k])).join("")}<text x="40" y="215" font-size="9" fill="gray">${esc(e.x[0])}</text><text x="390" y="215" font-size="9" fill="gray" text-anchor="end">${esc(e.x[N-1])}</text></svg>
   <div class="mu">${keys.map(k=>`<span style="color:${farbe[k]};margin-right:12px">● ${esc(k)}</span>`).join("")}</div><p class="mu">Logarithmische Skala. Rechenmodell, keine Garantie, keine Anlageberatung.</p></div>`}
 const FARBEN=["#6b7280","#2563eb","#16a34a","#d97706","#9333ea","#db2777","#0891b2","#dc2626"];
 const zt=s=>new Date(s*1000).toLocaleString("de-DE",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+/* ---------- Charts ---------- */
+const CH={kerzen:[],marker:[],von:0,n:120,amEnde:true,hover:null,coins:false,ind:{},ptr:new Map(),drag:null,pinch:0};
+const IVMS={"1m":6e4,"5m":3e5,"15m":9e5,"1h":36e5,"4h":144e5,"1d":864e5};
+function chEma(c,n){const k=2/(n+1),r=[];let e=null;c.forEach((v,i)=>{e=e==null?v:v*k+e*(1-k);r.push(i<n-1?null:e)});return r}
+function chBerechne(){const K=CH.kerzen,c=K.map(x=>x[4]);CH.ind.e20=chEma(c,20);CH.ind.e50=chEma(c,50);
+  const m=[],u=[],l=[];for(let i=0;i<c.length;i++){if(i<19){m.push(null);u.push(null);l.push(null);continue}
+    let s=0;for(let j=i-19;j<=i;j++)s+=c[j];const mm=s/20;let q=0;for(let j=i-19;j<=i;j++)q+=(c[j]-mm)**2;const sd=Math.sqrt(q/20);m.push(mm);u.push(mm+2*sd);l.push(mm-2*sd)}
+  CH.ind.bm=m;CH.ind.bu=u;CH.ind.bl=l;
+  const r=[];let ag=0,av=0;for(let i=0;i<c.length;i++){if(i==0){r.push(null);continue}const d=c[i]-c[i-1],g=Math.max(d,0),v=Math.max(-d,0);
+    if(i<=14){ag+=g/14;av+=v/14;r.push(i<14?null:(av==0?100:100-100/(1+ag/av)))}else{ag=(ag*13+g)/14;av=(av*13+v)/14;r.push(av==0?100:100-100/(1+ag/av))}}
+  CH.ind.rsi=r}
+async function chInit(){try{if(!CH.coins){const j=await api("/api/chart/coins");$("ch-coin").innerHTML=j.coins.map(c=>`<option>${esc(c)}</option>`).join("");CH.coins=true}await chLaden(true)}catch(e){$("ch-info").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
+async function chLaden(reset){const coin=$("ch-coin").value,iv=$("ch-iv").value;if(!coin)return;
+  try{const j=await api(`/api/chart?coin=${encodeURIComponent(coin)}&iv=${iv}&n=500`);
+    if(coin!==$("ch-coin").value||iv!==$("ch-iv").value)return;
+    const alt=CH.kerzen.length;CH.kerzen=j.kerzen;CH.marker=j.marker;CH.live=j.preis;chBerechne();
+    const L=CH.kerzen.length;if(reset){CH.n=Math.min(120,L);CH.von=L-CH.n;CH.amEnde=true}
+    else{CH.n=Math.min(CH.n,L);if(CH.amEnde)CH.von=L-CH.n;CH.von=Math.max(0,Math.min(CH.von,L-CH.n))}
+    $("ch-info").textContent=L?"":"Keine Kerzen für diese Auswahl.";chZeichnen()}
+  catch(e){$("ch-info").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
+function chZoom(f,fx){const L=CH.kerzen.length;if(!L)return;const alt=CH.n;let nn=Math.round(Math.max(20,Math.min(L,500,alt/f)));
+  const anker=fx==null?1:fx;CH.von=CH.von+(alt-nn)*anker;CH.n=nn;CH.von=Math.max(0,Math.min(CH.von,L-nn));CH.amEnde=CH.von+CH.n>=L;chZeichnen()}
+function chEnde(){const L=CH.kerzen.length;CH.von=Math.max(0,L-CH.n);CH.amEnde=true;chZeichnen()}
+function chKopf(i){const K=CH.kerzen;if(!K.length)return;const k=K[i==null?K.length-1:i],pr=i==null||i==K.length-1;
+  const ch=(k[4]/k[1]-1)*100,f=v=>num(v,v>=10?2:(v>=1?3:6));
+  $("ch-kopf").innerHTML=`<div><span>${esc($("ch-coin").value)} ${i==null?"letzter Kurs":new Date(k[0]).toLocaleString("de-DE",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</span><b>${f(pr&&CH.live?CH.live:k[4])} $</b></div>
+  <div><span>Kerze ±</span><b>${pc(ch)}</b></div><div><span>Open / Close</span><b>${f(k[1])} / ${f(k[4])}</b></div><div><span>Hoch / Tief</span><b>${f(k[2])} / ${f(k[3])}</b></div><div><span>Volumen</span><b>${num(k[5],0)}</b></div>`}
+function chZeichnen(){const cv=$("ch-cv"),K=CH.kerzen;if(!cv)return;const dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;if(!W)return;
+  cv.width=W*dpr;cv.height=H*dpr;const g=cv.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);
+  const cs=getComputedStyle(document.documentElement),UP=cs.getPropertyValue("--ok").trim()||"#16a34a",DN=cs.getPropertyValue("--bad").trim()||"#dc2626",MU=cs.getPropertyValue("--mu").trim()||"#888",BD=cs.getPropertyValue("--bd").trim()||"#ddd",TX=cs.getPropertyValue("--tx").trim()||"#000";
+  if(!K.length){g.fillStyle=MU;g.font="14px system-ui";g.fillText("Lade …",12,24);return}
+  const rsiAn=$("ch-rsi").checked,R=48,B=20,rsiH=rsiAn?Math.round(H*0.2):0,pl=6,pr=R,pt=6,pb=H-B-rsiH,PW=W-pl-pr;
+  const i0=Math.round(CH.von),i1=Math.min(K.length,i0+CH.n),n=i1-i0,cw=PW/n,xm=i=>pl+(i-i0+0.5)*cw;
+  let lo=Infinity,hi=-Infinity;for(let i=i0;i<i1;i++){lo=Math.min(lo,K[i][3]);hi=Math.max(hi,K[i][2]);if($("ch-bb").checked&&CH.ind.bu[i]!=null){hi=Math.max(hi,CH.ind.bu[i]);lo=Math.min(lo,CH.ind.bl[i])}}
+  const pad=(hi-lo)*0.06||hi*0.01;lo-=pad;hi+=pad;const y=v=>pt+(pb-pt)*(1-(v-lo)/(hi-lo)),fp=v=>num(v,v>=10?2:(v>=1?3:6));
+  g.font="11px system-ui";g.textBaseline="middle";g.lineWidth=1;
+  for(let k=0;k<=5;k++){const v=lo+(hi-lo)*k/5,yy=y(v);g.strokeStyle=BD;g.beginPath();g.moveTo(pl,yy);g.lineTo(W-pr,yy);g.stroke();g.fillStyle=MU;g.textAlign="left";g.fillText(fp(v),W-pr+4,yy)}
+  g.textAlign="center";const iv=$("ch-iv").value,step=Math.max(1,Math.round(n/5));
+  for(let i=i0+Math.floor(step/2);i<i1;i+=step){const d=new Date(K[i][0]);g.fillStyle=MU;g.fillText(iv==="1d"?d.toLocaleDateString("de-DE",{day:"2-digit",month:"2-digit"}):d.toLocaleString("de-DE",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}),xm(i),H-rsiH-B/2)}
+  if($("ch-vol").checked){let vm=0;for(let i=i0;i<i1;i++)vm=Math.max(vm,K[i][5]);for(let i=i0;i<i1;i++){const h=(pb-pt)*0.16*K[i][5]/(vm||1);g.fillStyle=(K[i][4]>=K[i][1]?UP:DN)+"55";g.fillRect(xm(i)-cw*0.35,pb-h,cw*0.7,h)}}
+  const lin=(arr,col,w)=>{g.strokeStyle=col;g.lineWidth=w||1.4;g.beginPath();let on=false;for(let i=i0;i<i1;i++){if(arr[i]==null){on=false;continue}const xx=xm(i),yy=y(arr[i]);if(!on){g.moveTo(xx,yy);on=true}else g.lineTo(xx,yy)}g.stroke()};
+  if($("ch-bb").checked){g.fillStyle="#6b728018";g.beginPath();let s=false;for(let i=i0;i<i1;i++){if(CH.ind.bu[i]==null)continue;const xx=xm(i);s?g.lineTo(xx,y(CH.ind.bu[i])):(g.moveTo(xx,y(CH.ind.bu[i])),s=true)}for(let i=i1-1;i>=i0;i--){if(CH.ind.bl[i]==null)continue;g.lineTo(xm(i),y(CH.ind.bl[i]))}g.fill();lin(CH.ind.bu,"#6b7280",1);lin(CH.ind.bl,"#6b7280",1);lin(CH.ind.bm,"#6b728099",1)}
+  if($("ch-typ").value==="l"){lin(K.map(k=>k[4]),TX,1.8)}else{for(let i=i0;i<i1;i++){const k=K[i],c=k[4]>=k[1]?UP:DN,xx=xm(i);g.strokeStyle=c;g.fillStyle=c;g.lineWidth=1;g.beginPath();g.moveTo(xx,y(k[2]));g.lineTo(xx,y(k[3]));g.stroke();
+    const t=y(Math.max(k[1],k[4])),h=Math.max(1,Math.abs(y(k[1])-y(k[4])));g.fillRect(xx-cw*0.35,t,Math.max(1,cw*0.7),h)}}
+  if($("ch-ema").checked){lin(CH.ind.e20,"#d97706");lin(CH.ind.e50,"#9333ea")}
+  if($("ch-mk").checked&&CH.marker.length){const ims=IVMS[iv];CH.marker.forEach(m=>{const tm=m.t*1000;let j=-1;for(let i=i0;i<i1;i++)if(K[i][0]<=tm&&tm<K[i][0]+ims)j=i;if(j<0)return;
+    const kauf=m.aktion.startsWith("KAUF")||m.aktion.startsWith("HEDGE AUF"),liq=m.aktion.startsWith("LIQ"),xx=xm(j),yy=y(m.preis||K[j][4]);g.fillStyle=liq?"#000":(kauf?UP:DN);g.beginPath();
+    if(liq){g.arc(xx,yy,6,0,7);g.fill();g.fillStyle="#fff";g.textAlign="center";g.fillText("L",xx,yy)}else if(kauf){g.moveTo(xx,yy-2);g.lineTo(xx-6,yy+10);g.lineTo(xx+6,yy+10);g.fill()}else{g.moveTo(xx,yy+2);g.lineTo(xx-6,yy-10);g.lineTo(xx+6,yy-10);g.fill()}})}
+  const last=K[K.length-1],lp=CH.live||last[4],yl=y(lp);if(yl>pt&&yl<pb){const c=last[4]>=last[1]?UP:DN;g.setLineDash([4,3]);g.strokeStyle=c;g.beginPath();g.moveTo(pl,yl);g.lineTo(W-pr,yl);g.stroke();g.setLineDash([]);g.fillStyle=c;g.fillRect(W-pr,yl-9,pr,18);g.fillStyle="#fff";g.textAlign="left";g.fillText(fp(lp),W-pr+4,yl)}
+  if(rsiAn){const top=H-rsiH,ry=v=>top+4+(rsiH-B/2-4)*(1-v/100);g.strokeStyle=BD;[30,70].forEach(v=>{g.beginPath();g.moveTo(pl,ry(v));g.lineTo(W-pr,ry(v));g.stroke();g.fillStyle=MU;g.textAlign="left";g.fillText(v,W-pr+4,ry(v))});
+    g.strokeStyle="#2563eb";g.lineWidth=1.4;g.beginPath();let on=false;for(let i=i0;i<i1;i++){const v=CH.ind.rsi[i];if(v==null){on=false;continue}on?g.lineTo(xm(i),ry(v)):(g.moveTo(xm(i),ry(v)),on=true)}g.stroke();g.fillStyle=MU;g.textAlign="left";g.fillText("RSI 14",pl+4,top+10)}
+  const h=CH.hover;if(h&&h.x>=pl&&h.x<=W-pr&&h.y>=pt&&h.y<=pb){const i=Math.max(i0,Math.min(i1-1,i0+Math.floor((h.x-pl)/cw)));g.setLineDash([3,3]);g.strokeStyle=MU;g.lineWidth=1;g.beginPath();g.moveTo(xm(i),pt);g.lineTo(xm(i),pb);g.moveTo(pl,h.y);g.lineTo(W-pr,h.y);g.stroke();g.setLineDash([]);
+    g.fillStyle=TX;g.fillRect(W-pr,h.y-9,pr,18);g.fillStyle=cs.getPropertyValue("--c").trim()||"#fff";g.textAlign="left";g.fillText(fp(lo+(hi-lo)*(1-(h.y-pt)/(pb-pt))),W-pr+4,h.y);chKopf(i)}else chKopf(null)}
+function chPtr(){const cv=$("ch-cv");if(cv.dataset.ok)return;cv.dataset.ok=1;
+  const pos=e=>{const r=cv.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top}};
+  cv.addEventListener("pointerdown",e=>{cv.setPointerCapture(e.pointerId);CH.ptr.set(e.pointerId,pos(e));if(CH.ptr.size===1)CH.drag={x:pos(e).x,von:CH.von};else{const p=[...CH.ptr.values()];CH.pinch=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y)}});
+  cv.addEventListener("pointermove",e=>{const p=pos(e);if(CH.ptr.has(e.pointerId))CH.ptr.set(e.pointerId,p);
+    if(CH.ptr.size===2){const q=[...CH.ptr.values()],d=Math.hypot(q[0].x-q[1].x,q[0].y-q[1].y);if(CH.pinch>0&&d>0){chZoom(d/CH.pinch,0.5);}CH.pinch=d;return}
+    if(CH.drag&&CH.ptr.size===1){const L=CH.kerzen.length,cw=(cv.clientWidth-54)/CH.n;CH.von=Math.max(0,Math.min(L-CH.n,CH.drag.von-(p.x-CH.drag.x)/cw));CH.amEnde=CH.von+CH.n>=L-0.5;CH.hover=null}else CH.hover=p;chZeichnen()});
+  const ende=e=>{CH.ptr.delete(e.pointerId);CH.drag=null;CH.pinch=0;if(e.pointerType!=="mouse")CH.hover=null;chZeichnen()};
+  cv.addEventListener("pointerup",ende);cv.addEventListener("pointercancel",ende);cv.addEventListener("pointerleave",()=>{CH.hover=null;chZeichnen()});
+  cv.addEventListener("wheel",e=>{e.preventDefault();const p=pos(e);chZoom(e.deltaY<0?1.15:1/1.15,Math.max(0,Math.min(1,(p.x-6)/(cv.clientWidth-54))))},{passive:false});
+  window.addEventListener("resize",()=>{if(AKT==="charts")chZeichnen()})}
 async function lvLaden(){lvZeigen(await api("/api/testing"))}
-function lvZeigen(s){
+let ZT=null;function zielSpeichern(){clearTimeout(ZT);ZT=setTimeout(()=>api("/api/einstellungen",{tagesziel_usd:$("lv-ziel").value||0}).catch(()=>{}),600);if(window.LVS)lvZeigen(window.LVS)}
+function lvZeigen(s){window.LVS=s;const zl=+$("lv-ziel").value||0,kap=+$("lv-kap").value||(s.start_kapital||0);
+  $("lv-zielinfo").innerHTML=zl>0&&kap>0?`Für ${usd(zl)} pro Tag auf ${usd(kap)} Kapital brauchst du ${num(zl/kap*100,2)} % pro Tag, das sind etwa ${num(zl*365/kap*100,0)} % pro Jahr (ohne Zinseszins). Mit der Tabelle unten siehst du, was die Strategien im Live-Test tatsächlich pro Tag gebracht haben.`:"";
   $("lv-preise").innerHTML=Object.entries(s.preise).map(([c,p])=>`<div><span>${esc(c)} live</span><b>${p?usd(p):"–"}</b></div>`).join("")+`<div><span>Kurs-Alter</span><b>${s.preise_alter==null?"–":s.preise_alter+" s"}</b></div>`;
   $("lv-status").innerHTML=(s.fehler?`<span class="r">${esc(s.fehler)}</span><br>`:"")+(s.text?`⏳ ${esc(s.text)}<br>`:"")+(!s.vorhanden?"Noch nicht gestartet. Lege ein Startkapital fest und klicke Start.":
     `${s.laeuft?'<b class="g">● läuft</b>':'<b class="r">■ gestoppt</b>'} · seit ${num(s.tage,1)} Tagen · letzter Tagesschritt: ${esc(s.letzter_tag||"steht noch aus (erster Lauf lädt Daten)")} · ${esc(s.kostenmodell)} · Werte: ${esc(s.coins.join(", "))}`);
   if(!s.vorhanden){$("lv-out").innerHTML="";return}
   const Z=[...s.zeilen].sort((a,b)=>b.wert-a.wert);
   const col={};s.zeilen.forEach((z,i)=>col[z.name]=FARBEN[i%FARBEN.length]);
-  const rows=Z.map(z=>`<tr><td style="color:${col[z.name]}"><b>● ${esc(z.name)}</b></td><td><b>${usd(z.wert)}</b></td><td>${pc(z.pnl)}</td><td>${esc(z.signal)}</td><td>${esc(z.pos)}</td><td>${z.trades}</td><td>${usd(z.gebuehren)}</td></tr>`).join("");
+  const rows=Z.map(z=>`<tr><td style="color:${col[z.name]}"><b>● ${esc(z.name)}</b></td><td><b>${usd(z.wert)}</b></td><td>${pc(z.pnl)}</td><td>${s.tage>=1?`<span class="${(z.wert-s.start_kapital)/s.tage>=0?"g":"r"}">${usd((z.wert-s.start_kapital)/s.tage)}</span>${zl>0&&(z.wert-s.start_kapital)/s.tage>=zl?" ✔":""}`:"–"}</td><td>${esc(z.signal)}</td><td>${esc(z.pos)}</td><td>${z.trades}</td><td>${z.liquidiert?`<b class="r">${z.liquidiert}</b>`:"0"}</td><td>${usd(z.gebuehren)}</td></tr>`).join("");
   let chart='<p class="mu">Der Verlauf füllt sich alle 5 Minuten, sobald der erste Tagesschritt gelaufen ist.</p>';
   const ks=Object.keys(s.kurven),N=s.x.length;
   if(N>=2){const all=ks.flatMap(k=>s.kurven[k]).filter(v=>v!=null),lo=Math.min(...all),hi=Math.max(...all),sp=(hi-lo)||1;
     const line=(y,c)=>`<polyline fill="none" stroke="${c}" stroke-width="1.8" points="${y.map((v,i)=>v==null?"":(40+350*i/(N-1)).toFixed(1)+","+(10+190*(1-(v-lo)/sp)).toFixed(1)).join(" ")}"/>`;
     chart=`<svg viewBox="0 0 400 220" style="width:100%"><text x="2" y="14" font-size="8" fill="gray">${usd(hi)}</text><text x="2" y="200" font-size="8" fill="gray">${usd(lo)}</text>${ks.map(k=>line(s.kurven[k],col[k])).join("")}<text x="40" y="215" font-size="9" fill="gray">${zt(s.x[0])}</text><text x="390" y="215" font-size="9" fill="gray" text-anchor="end">${zt(s.x[N-1])}</text></svg><div class="mu">${ks.map(k=>`<span style="color:${col[k]};margin-right:12px">● ${esc(k)}</span>`).join("")}</div>`}
   const tr=s.trades.length?`<table><tr><th>Zeit</th><th>Strategie</th><th>Aktion</th><th>Wert</th><th>Betrag</th><th>Kurs</th></tr>${s.trades.map(t=>`<tr><td>${zt(t.t)}</td><td>${esc(t.konto)}</td><td>${esc(t.aktion)}</td><td>${esc(t.coin)}</td><td>${usd(t.usd)}</td><td>${num(t.preis,2)}</td></tr>`).join("")}</table>`:'<p class="mu">Noch keine Trades.</p>';
-  $("lv-out").innerHTML=`<div class="card"><b>Alle Strategien parallel</b> <span class="mu">Startkapital je ${usd(s.start_kapital)} · "Signal heute" = Werte, die die Regel aktuell halten will</span><table style="margin-top:8px"><tr><th>Strategie</th><th>Wert</th><th>±</th><th>Signal heute</th><th>Positionen</th><th>Trades</th><th>Gebühren</th></tr>${rows}</table></div>
+  $("lv-out").innerHTML=`<div class="card"><b>Alle Strategien parallel</b> <span class="mu">Startkapital je ${usd(s.start_kapital)} · "Signal heute" = Werte, die die Regel aktuell halten will</span><table style="margin-top:8px"><tr><th>Strategie</th><th>Wert</th><th>±</th><th>Ø pro Tag</th><th>Signal heute</th><th>Positionen</th><th>Trades</th><th>Liquid.</th><th>Gebühren</th></tr>${rows}</table></div>
   <div class="card"><b>Kapitalverlauf</b>${chart}</div><div class="card"><b>Letzte Trades</b>${tr}</div>`}
 async function lvAktion(pfad,body){try{await api(pfad,body||{});await lvLaden()}catch(e){$("lv-status").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
 function lvStart(){lvAktion("/api/testing/start",{kapital:$("lv-kap").value})}
@@ -870,7 +1025,7 @@ function lvReset(){if(confirm("Alle virtuellen Konten löschen und mit dem Start
 let IV=null;
 async function ivLaden(){const c=await api("/api/einstellungen");IV=await api("/api/investing");
   if(!$("iv-monat").value)$("iv-monat").value=c.invest_monatlich_usd||"";
-  $("iv-cap").value=c.invest_max_pro_strategie_prozent;$("iv-fcap").value=c.invest_funding_max_prozent;$("iv-tage").value=c.invest_min_live_tage;
+  $("iv-cap").value=c.invest_max_pro_strategie_prozent;$("iv-fcap").value=c.invest_funding_max_prozent;$("iv-tage").value=c.invest_min_live_tage;$("iv-hebel").value=c.invest_hebel||1;$("iv-ohne").checked=!!c.invest_hebel_ohne_freigabe;hebelAnz("iv-hebel","iv-hv","iv-hw");
   ivZeigen()}
 function ivZeigen(){const s=IV;if(!s)return;
   const tag=864e2*1000,n=Date.now();
@@ -882,15 +1037,16 @@ function ivZeigen(){const s=IV;if(!s)return;
 function ivTabelle(){const s=IV;if(!s)return;const b=+$("iv-monat").value||0,res=s.reserve||0,ges=b+res;
   const warn=s.labor_vorhanden?"":`<div class="card warn"><b>Noch kein Labor-Ergebnis</b><p class="mu">Wechsle zu Testing → Strategie-Labor und berechne den Vergleich. Bis dahin bleibt jede Einzahlung als Cash liegen.</p></div>`;
   const rows=s.plan.map(d=>`<tr><td><b>${esc(d.name)}</b></td><td>${d.cagr==null?"–":pc(d.cagr)}</td><td>${d.live_tage==null||d.live_tage<1?"noch zu kurz":num(d.live_tage,0)+" Tage: "+pc(d.live_pnl)}</td>
-    <td class="${d.ok?"g":"r"}">${d.ok?"freigegeben":"gesperrt"}<div class="mu">${d.gruende.map(esc).join("<br>")}</div></td><td><b>${num(d.gewicht*100)} %</b></td><td>${usd(ges*d.gewicht)}</td></tr>`).join("");
-  $("iv-plan").innerHTML=warn+`<div class="card"><b>Freigabe und Aufteilung</b><table style="margin-top:8px"><tr><th>Strategie</th><th>Backtest p. a.</th><th>Live-Test</th><th>Status</th><th>Anteil</th><th>Betrag bei dieser Einzahlung</th></tr>${rows}
-    <tr><td><b>Cash (nicht verteilt)</b></td><td></td><td></td><td class="mu">Rest durch Obergrenzen oder keine Freigabe</td><td><b>${num(s.cash_anteil)} %</b></td><td>${usd(ges*s.cash_anteil/100)}</td></tr></table>${res>0?`<p class="mu">Enthält ${usd(res)} Cash aus früheren Einzahlungen.</p>`:""}</div>`}
+    <td class="${d.ok?"g":"r"}">${d.ok?"freigegeben":"gesperrt"}<div class="mu">${d.gruende.map(esc).join("<br>")}</div></td><td>${d.id==="fund"?"–":(d.hebel_wunsch>1?`<b>${num(d.hebel,0)}x</b> <span class="mu">(gewünscht ${num(d.hebel_wunsch,0)}x)</span>`:"1x")}<div class="mu">${esc(d.hebel_hinweis||"")}</div></td><td><b>${num(d.gewicht*100)} %</b></td><td>${usd(ges*d.gewicht)}</td></tr>`).join("");
+  $("iv-plan").innerHTML=warn+`<div class="card"><b>Freigabe und Aufteilung</b><table style="margin-top:8px"><tr><th>Strategie</th><th>Backtest p. a.</th><th>Live-Test</th><th>Status</th><th>Hebel</th><th>Anteil</th><th>Betrag bei dieser Einzahlung</th></tr>${rows}
+    <tr><td><b>Cash (nicht verteilt)</b></td><td></td><td></td><td class="mu">Rest durch Obergrenzen oder keine Freigabe</td><td></td><td><b>${num(s.cash_anteil)} %</b></td><td>${usd(ges*s.cash_anteil/100)}</td></tr></table>${res>0?`<p class="mu">Enthält ${usd(res)} Cash aus früheren Einzahlungen.</p>`:""}</div>`}
 function ivAuftraege(){const s=IV;if(!s)return;
   if(!s.vorhanden){$("iv-auftr").innerHTML='<div class="card mu">Noch keine Einzahlung gebucht. Buche sie unter "Plan &amp; Einzahlung".</div>';return}
   const a=s.auftraege,sum=a.reduce((x,y)=>x+(y.gebuehr_phantom||0),0);
   const liste=a.length?`<table>${a.map(x=>`<tr><td>${esc(x.text)}</td><td class="mu">Gebühr ca. ${usd(x.gebuehr)}</td><td><button class="btn" onclick="ivBest('${esc(x.id)}')">Ausgeführt ✓</button></td></tr>`).join("")}</table>
-    <div class="row"><button class="btn p" onclick="ivBest('')">Alle als ausgeführt bestätigen</button></div><p class="mu">Gebühren geschätzt nach dem Modell "${esc(s.kostenmodell)}". Würdest du die Käufe/Verkäufe als Phantom In-App-Swap machen, wären es ca. ${usd(sum)} (0,85 %).</p>`:'<p class="g"><b>Alles erledigt.</b> Dein Bestand entspricht dem Ziel.</p>';
-  const ziel=Object.entries(s.ziel).map(([c,v])=>`<tr><td>${esc(c)}</td><td>${num(v.einheiten,5)}</td><td>${usd(v.usd)}</td><td>${s.ist[c]?num(s.ist[c].einheiten,5):"0"}</td></tr>`).join("");
+    <div class="row"><button class="btn p" onclick="ivBest('')">Alle als ausgeführt bestätigen</button></div>${Object.keys(s.ziel_hebel||{}).length?'<p class="mu"><b>Hebel-Positionen:</b> Eröffne sie als Perp-Long auf Hyperliquid mit isoliertem Margin und stelle den Hebel dort pro Coin ein. Verschiedene Strategien auf demselben Coin sind an der Börse eine einzige Position; der angegebene Liquidationspreis ist der nächstgelegene. Eine Liquidation passiert an der Börse automatisch und sofort, auch wenn dieses Programm gerade nicht läuft.</p>':""}<p class="mu">Gebühren geschätzt nach dem Modell "${esc(s.kostenmodell)}". Würdest du die Käufe/Verkäufe als Phantom In-App-Swap machen, wären es ca. ${usd(sum)} (0,85 %).</p>`:'<p class="g"><b>Alles erledigt.</b> Dein Bestand entspricht dem Ziel.</p>';
+  const ziel=Object.entries(s.ziel).map(([c,v])=>`<tr><td>${esc(c)}</td><td>${num(v.einheiten,5)}</td><td>${usd(v.usd)}</td><td>${s.ist[c]?num(s.ist[c].einheiten,5):"0"}</td></tr>`).join("")
+    +Object.entries(s.ziel_hebel||{}).map(([c,v])=>`<tr><td>${esc(c)} <b>Perp-Long ${num(v.L,0)}x</b><div class="mu">Einsatz ${usd(v.margin)} · Liquidation ab ca. ${num(v.liq,2)} $</div></td><td>${num(v.einheiten,5)}</td><td>${usd(v.usd)}</td><td>${(s.ist_hebel||{})[c]?num(s.ist_hebel[c].einheiten,5):"0"}</td></tr>`).join("");
   const kt=s.konten.map(k=>`<tr><td><b>${esc(k.name)}</b></td><td>${usd(k.eingezahlt)}</td><td>${usd(k.wert)}</td><td>${pc(k.pnl)}</td><td>${esc(k.pos)}</td></tr>`).join("");
   const ez=s.einzahlungen.map(e=>`<tr><td>${new Date(e.t*1000).toLocaleDateString("de-DE")}</td><td>${usd(e.betrag)}</td><td class="mu">${Object.entries(e.verteilt).map(([k,v])=>esc(k)+" "+usd(v)).join(" · ")||"alles Cash"}</td></tr>`).join("");
   $("iv-auftr").innerHTML=`<div class="card"><b>Offene Aufträge für Phantom</b><p class="mu">Führe diese selbst aus und bestätige danach. Der Bot sieht dein Phantom-Guthaben nicht und geht davon aus, dass du genau das ausgeführt hast. Das Geld bleibt bei dir.</p>${liste}</div>
@@ -902,11 +1058,11 @@ async function ivEinzahlen(){const b=+$("iv-monat").value;if(!(b>0)){$("iv-msg")
   try{const r=await api("/api/investing/einzahlen",{betrag:b});$("iv-msg").innerHTML=`<span class="g">Gebucht: ${Object.entries(r.verteilt).map(([k,v])=>esc(k)+" "+usd(v)).join(" · ")||"alles als Cash"}. Die Aufträge erscheinen unter "Positionen &amp; Aufträge" (nach wenigen Sekunden).</span>`;await ivLaden()}
   catch(e){$("iv-msg").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
 async function ivMonatSpeichern(){try{await api("/api/einstellungen",{invest_monatlich_usd:$("iv-monat").value||0});$("iv-msg").innerHTML='<span class="g">Monatsbetrag gemerkt.</span>'}catch(e){$("iv-msg").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
-async function ivRegeln(){try{await api("/api/einstellungen",{invest_max_pro_strategie_prozent:$("iv-cap").value,invest_funding_max_prozent:$("iv-fcap").value,invest_min_live_tage:$("iv-tage").value});$("iv-msg2").innerHTML='<span class="g">Gespeichert.</span>';await ivLaden()}catch(e){$("iv-msg2").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
+async function ivRegeln(){try{await api("/api/einstellungen",{invest_max_pro_strategie_prozent:$("iv-cap").value,invest_funding_max_prozent:$("iv-fcap").value,invest_min_live_tage:$("iv-tage").value,invest_hebel:$("iv-hebel").value,invest_hebel_ohne_freigabe:$("iv-ohne").checked});$("iv-msg2").innerHTML='<span class="g">Gespeichert.</span>';await ivLaden()}catch(e){$("iv-msg2").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
 async function hgSpeichern(){try{await api("/api/einstellungen",{hintergrund:$("hg").checked});$("msg5").innerHTML='<span class="g">Gespeichert.</span>'}catch(e){$("msg5").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
 async function beenden(){if(!confirm("Programm beenden? Der Live-Test pausiert, bis du es wieder startest."))return;try{await api("/api/beenden",{})}catch(e){}document.body.innerHTML='<main><div class="card"><b>Programm beendet.</b><p class="mu">Du kannst dieses Fenster schließen. Zum Weitermachen startest du das Programm wieder.</p></div></main>'}
 async function ivBest(id){try{await api("/api/investing/bestaetigen",{id:id});await ivLaden()}catch(e){alert(e.message)}}
-setInterval(()=>{if(document.hidden)return;if(AKT==="live")lvLaden().catch(()=>{});if(AKT==="plan"||AKT==="auftraege")ivLaden().catch(()=>{})},8000);
+setInterval(()=>{if(document.hidden)return;if(AKT==="live")lvLaden().catch(()=>{});if(AKT==="charts")chLaden(false);if(AKT==="plan"||AKT==="auftraege")ivLaden().catch(()=>{})},8000);
 kapital();setInterval(kapital,60000);
 setInterval(()=>fetch("/api/ping").catch(()=>{}),15000);fetch("/api/ping");
 setModul(MODUL);

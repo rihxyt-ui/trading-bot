@@ -28,6 +28,12 @@ KOSTENMODELLE = {
 PERP_TAKER, PERP_SLIP = 0.045, 0.03        # Hyperliquid Perps, Basis-Stufe
 FUNDING = {"hebel": 3.0, "ein": 0.08, "aus": 0.02, "fenster": 7}   # Short-Hebel, Ein-/Ausstieg p.a.
 
+# ---- Hebel (nur Richtungsstrategien, long). Perps auf Hyperliquid, isoliertes Margin.
+HEBEL_STUFEN = [1, 2, 3, 5, 10, 20, 50]
+HEBEL_MAX_STANDARD = {"BTC": 40.0, "ETH": 25.0, "SOL": 20.0}   # Annahme; wird bei Verbindung von Hyperliquid ueberschrieben
+FUNDING_STANDARD_TAG = 0.00125 / 100 * 24                      # Annahme ohne Daten: Basiszins 0,00125 % pro Stunde
+_MAXH = {}
+
 
 # ------------------------------------------------------------------ Indikatoren
 def ema(s, n):
@@ -238,6 +244,98 @@ def funding_strategie(tagesfunding, verz):
     return port, trades, float(np.mean(expo)), float(pd.concat(kost, axis=1).mean(axis=1).mean() * TAGE)
 
 
+# ------------------------------------------------------------------ Hebel
+def lade_max_hebel():
+    """Holt den maximalen Hebel je Coin von Hyperliquid (oeffentlich). Bei Fehler bleiben die Standardwerte."""
+    try:
+        for u in hl_post({"type": "meta"})["universe"]:
+            _MAXH[u["name"]] = float(u["maxLeverage"])
+        return True
+    except Exception:
+        return False
+
+
+def max_hebel(coin):
+    return float(_MAXH.get(coin) or HEBEL_MAX_STANDARD.get(coin, 10.0))
+
+
+def wirk_hebel(coin, hebel):
+    return max(1.0, min(float(hebel), max_hebel(coin)))
+
+
+def liq_preis(p0, hebel, coin):
+    """Liquidationspreis einer Long-Position (isoliertes Margin). Wartungsmargin = 1 / (2 x Maximalhebel). Naeherung."""
+    mm = 1.0 / (2.0 * max_hebel(coin))
+    return p0 * (1.0 - 1.0 / hebel) / (1.0 - mm)
+
+
+def lauf_asset_hebel(df, signal, coin, hebel, extra_verzoegerung, funding_tag=None):
+    """
+    Long mit Hebel, Tag fuer Tag. Eintritt zum Schlusskurs des Vortags (wie im 1x-Modell), Margin = 1 Einheit Eigenkapital.
+    Kosten: Perp-Taker-Gebuehr + Slippage auf die Positionsgroesse (Ein- und Ausstieg), Funding taeglich auf die Positionsgroesse.
+    Liquidation: Tagestief <= Liquidationspreis -> die gesamte Margin dieser Position ist weg; neuer Einstieg erst bei neuem Signal.
+    Rueckgabe: (Tagesrenditen, Position (1 = im Markt), Anzahl Liquidationen).
+    """
+    L = wirk_hebel(coin, hebel)
+    kp = (PERP_TAKER + PERP_SLIP) / 100
+    sig = pd.Series(signal, index=df.index).shift(1 + extra_verzoegerung).fillna(0.0).values
+    c, lo = df["Close"].values, df["Low"].values
+    n = len(c)
+    f = np.full(n, FUNDING_STANDARD_TAG)
+    if funding_tag is not None and len(funding_tag):
+        fs = funding_tag.reindex(df.index).values
+        f = np.where(np.isnan(fs), FUNDING_STANDARD_TAG, fs)
+    r, pe = np.zeros(n), np.zeros(n)
+    drin = gesperrt = False
+    eq_prev = 1.0
+    p0 = liq = kosten = 0.0
+    liqs = 0
+    for i in range(n):
+        will = sig[i] > 0
+        if not will:
+            gesperrt = False
+        if drin and not will:                       # Ausstieg zum Schlusskurs des Vortags
+            fee = L * (c[i - 1] / p0) * kp
+            r[i] = (eq_prev - fee) / eq_prev - 1.0
+            drin = False
+            continue
+        if will and not drin and not gesperrt and i > 0:
+            drin, p0, eq_prev, kosten = True, c[i - 1], 1.0, L * kp
+            liq = liq_preis(p0, L, coin) if L > 1 else 0.0
+        if not drin:
+            continue
+        pe[i] = 1.0
+        kosten += L * (c[i] / p0) * f[i]
+        eq = 1.0 + L * (c[i] / p0 - 1.0) - kosten
+        if (L > 1 and lo[i] <= liq) or eq <= 0:     # Liquidation
+            r[i], drin, gesperrt = -1.0, False, True
+            liqs += 1
+            continue
+        r[i] = eq / eq_prev - 1.0
+        eq_prev = eq
+    return pd.Series(r, index=df.index), pd.Series(pe, index=df.index), liqs
+
+
+def richtungs_strategie_hebel(ohlcv, strat, signale, verz, hebel, funding=None):
+    rs, trades, liqs = {}, [], 0
+    for sym, df in ohlcv.items():
+        coin = coin_aus_symbol(sym)
+        ft = funding[coin] if (funding is not None and not funding.empty and coin in funding.columns) else None
+        r, pos, n_liq = lauf_asset_hebel(df, signale[(strat["id"], sym)], coin, hebel, verz, ft)
+        rs[sym] = r
+        trades += trades_liste(pos, r)
+        liqs += n_liq
+    return pd.concat(rs, axis=1).mean(axis=1), trades, liqs
+
+
+def hebel_zeile(r, trades, liqs, hebel):
+    m = metriken(r)
+    h1, h2 = haelften(r)
+    return {"hebel": hebel, "cagr": m["cagr"] * 100, "dd": m["dd"] * 100, "faktor": m["faktor"],
+            "sharpe_h1": h1, "sharpe_h2": h2, "trades": len(trades), "liq": liqs,
+            "frei": bool(h1 > 0 and h2 > 0 and m["cagr"] > 0 and liqs == 0 and len(trades) >= MIN_TRADES)}
+
+
 # ------------------------------------------------------------------ Vergleich
 def zeile(sid, name, text, typ, r, trades, expo, kosten_pa, r_ohne_verz=None, plattform=None):
     m = metriken(r)
@@ -283,7 +381,18 @@ def rechne_vergleich(ohlcv, funding, kapital, modell="hl_spot_taker", hinweise=N
         r0 = richtungs_strategie(ohlcv, s, signale, modell, 0)[0]
         plat = {m: metriken(kuerzen(richtungs_strategie(ohlcv, s, signale, m, 1)[0]))["cagr"] * 100
                 for m in KOSTENMODELLE}
-        zeilen.append(zeile(s["id"], s["name"], s["text"], "richtung", kuerzen(r), tr, ex, kp, kuerzen(r0), plat))
+        z1 = zeile(s["id"], s["name"], s["text"], "richtung", kuerzen(r), tr, ex, kp, kuerzen(r0), plat)
+        z1["hebel_tabelle"] = []
+        for lv in HEBEL_STUFEN:
+            if lv == 1:
+                rl, trl, ql = r, tr, 0
+            else:
+                rl, trl, ql = richtungs_strategie_hebel(ohlcv, s, signale, 1, lv, funding)
+            hz = hebel_zeile(kuerzen(rl), trl, ql, lv)
+            if lv == 1:
+                hz["liq"] = 0
+            z1["hebel_tabelle"].append(hz)
+        zeilen.append(z1)
         kurven[s["id"]] = kuerzen(r)
     if funding is not None and not funding.empty:
         r, tr, ex, kp = funding_strategie(funding, 1)
@@ -304,7 +413,8 @@ def rechne_vergleich(ohlcv, funding, kapital, modell="hl_spot_taker", hinweise=N
     x = [str(d.date()) for d in kurven["bh"].index[::5]]
     kv = {z["name"]: [round(float(basis * v), 2) for v in (1 + kurven[z["id"]]).cumprod().iloc[::5]] for z in zeilen}
     return {"zeitraum": [str(start.date()), str(ende.date())], "basis": basis, "kapital_gesetzt": bool(kapital and kapital > 0),
-            "kostenmodell": KOSTENMODELLE[modell]["name"], "zeilen": zeilen, "kurven": kv, "x": x,
+            "kostenmodell": KOSTENMODELLE[modell]["name"], "max_hebel": {coin_aus_symbol(s_): max_hebel(coin_aus_symbol(s_)) for s_ in ohlcv},
+            "zeilen": zeilen, "kurven": kv, "x": x,
             "urteil": urteil(zeilen, hinweise), "hinweise": hinweise,
             "erstellt": time.strftime("%Y-%m-%d %H:%M")}
 
@@ -457,6 +567,31 @@ def lade_hl_kerzen(coin, tage=400):
                float(k["c"]), float(k["v"])) for k in daten if int(k["T"]) <= jetzt]
     df = pd.DataFrame(zeilen, columns=["t", "Open", "High", "Low", "Close", "Volume"])
     return df.set_index("t") if len(df) else df
+
+
+INTERVALLE = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
+_COINS = {"zeit": 0.0, "liste": []}
+
+
+def lade_kerzen_iv(coin, iv, n=300):
+    """Kerzen fuer den Chart (inkl. der laufenden Kerze). Zeile: [Zeit ms, Open, High, Low, Close, Volumen]."""
+    ms = INTERVALLE[iv]
+    jetzt = int(time.time() * 1000)
+    daten = hl_post({"type": "candleSnapshot", "req": {"coin": coin, "interval": iv, "startTime": jetzt - n * ms, "endTime": jetzt}})
+    return [[int(k["t"]), float(k["o"]), float(k["h"]), float(k["l"]), float(k["c"]), float(k["v"])] for k in daten]
+
+
+def hl_coins():
+    """Alle handelbaren Perp-Maerkte von Hyperliquid (1 Stunde zwischengespeichert)."""
+    if time.time() - _COINS["zeit"] < 3600 and _COINS["liste"]:
+        return _COINS["liste"]
+    try:
+        liste = [u["name"] for u in hl_post({"type": "meta"})["universe"] if not u.get("isDelisted")]
+        _COINS.update(zeit=time.time(), liste=liste)
+    except Exception:
+        if not _COINS["liste"]:
+            return ["BTC", "ETH", "SOL"]
+    return _COINS["liste"]
 
 
 def coin_aus_symbol(sym):

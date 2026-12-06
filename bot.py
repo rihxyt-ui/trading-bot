@@ -46,6 +46,7 @@ STANDARD = {
     "labor_kosten": "hl_spot_taker", "labor_funding_tage": 730,
     "invest_monatlich_usd": 0, "invest_max_pro_strategie_prozent": 40,
     "invest_funding_max_prozent": 30, "invest_min_live_tage": 30,
+    "hebel": 1, "invest_hebel": 1, "tagesziel_usd": 0, "invest_hebel_ohne_freigabe": False,
     "hintergrund": False}
 
 

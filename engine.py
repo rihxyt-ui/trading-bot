@@ -23,6 +23,7 @@ TICK = 15                    # Sekunden zwischen Live-Kursabfragen
 SAMPLE_SEK = 300             # Abstand der Punkte im Kapitalverlauf
 MAX_VERLAUF, MAX_TRADES = 4000, 300
 MIN_AUFTRAG_USD = 10.0
+PERP_KOST_PCT = S.PERP_TAKER + S.PERP_SLIP      # Gebuehr + Slippage pro Seite fuer Hebel-Positionen (Perps)
 
 NAMEN = {"bh": "Buy & Hold (Vergleich)", **{s["id"]: s["name"] for s in S.STRATEGIEN}, "fund": "Funding Arbitrage"}
 SIDS_TESTING = ["bh"] + [s["id"] for s in S.STRATEGIEN] + ["fund"]
@@ -34,7 +35,8 @@ def heute_utc():
 
 
 def neues_konto(cash):
-    return {"cash": float(cash), "pos": {}, "fund": {}, "gebuehren": 0.0, "trades": 0, "eingezahlt": float(cash)}
+    return {"cash": float(cash), "pos": {}, "fund": {}, "hebel": {}, "L": 1.0, "liquidiert": 0,
+            "gebuehren": 0.0, "trades": 0, "eingezahlt": float(cash)}
 
 
 def konto_wert(k, preise):
@@ -58,12 +60,54 @@ def verkauf(k, coin, preis, kost_pct, ts, sid, log):
     u = k["pos"].pop(coin, 0.0)
     if u <= 0:
         return
+    h = k.get("hebel", {}).pop(coin, None)
+    if h:                                    # Hebel-Position: Perp-Gebuehren
+        kost_pct = PERP_KOST_PCT
     brutto = u * preis
     fee = brutto * kost_pct / 100
     k["cash"] += brutto - fee
     k["gebuehren"] += fee
     k["trades"] += 1
-    log.append({"t": ts, "konto": sid, "aktion": "VERKAUF", "coin": coin, "usd": round(brutto, 2), "preis": preis})
+    log.append({"t": ts, "konto": sid, "aktion": "VERKAUF" + (f" {h['L']:g}x" if h else ""), "coin": coin,
+                "usd": round(brutto, 2), "preis": preis})
+
+
+def kauf_hebel(k, coin, margin, hebel, preis, ts, sid, log):
+    """Perp-Long mit Hebel. Das Konto leiht sich die Differenz (Cash wird negativ); Eigenkapital = Cash + Positionswert."""
+    if margin < 1 or preis <= 0:
+        return
+    notional = margin * hebel
+    fee = notional * PERP_KOST_PCT / 100
+    k["cash"] -= notional
+    k["pos"][coin] = k["pos"].get(coin, 0.0) + (notional - fee) / preis
+    k.setdefault("hebel", {})[coin] = {"L": hebel, "N": notional, "M": margin, "p0": preis,
+                                       "liq": S.liq_preis(preis, hebel, coin)}
+    k["gebuehren"] += fee
+    k["trades"] += 1
+    log.append({"t": ts, "konto": sid, "aktion": f"KAUF {hebel:g}x", "coin": coin, "usd": round(notional, 2), "preis": preis,
+                "liq": round(k["hebel"][coin]["liq"], 4)})
+
+
+def hebel_funding(k, summen, preise):
+    """Longs zahlen positives Funding (und bekommen negatives) auf die aktuelle Positionsgroesse."""
+    for coin in k.get("hebel", {}):
+        k["cash"] -= k["pos"].get(coin, 0.0) * preise.get(coin, 0.0) * summen.get(coin, 0.0)
+
+
+def pruefe_liquidation(k, preise, ts, sid, log):
+    """Liquidation: Kurs am oder unter dem Liquidationspreis -> die Margin dieser Position ist weg (konservative Annahme)."""
+    res = []
+    for coin, h in list(k.get("hebel", {}).items()):
+        p = preise.get(coin)
+        if p and p <= h["liq"]:
+            k["pos"].pop(coin, None)
+            k["hebel"].pop(coin, None)
+            k["cash"] += h["N"] - h["M"]
+            k["liquidiert"] = k.get("liquidiert", 0) + 1
+            log.append({"t": ts, "konto": sid, "aktion": f"LIQUIDIERT {h['L']:g}x", "coin": coin,
+                        "usd": round(h["N"], 2), "preis": p})
+            res.append(coin)
+    return res
 
 
 def funding_kosten_seite():
@@ -76,7 +120,7 @@ def funding_gutschrift(k, summen):
         k["cash"] += notional * summen.get(coin, 0.0)
 
 
-def tagesschritt_konto(sid, k, welt, preise, kost_pct, coins, ts, log):
+def tagesschritt_konto(sid, k, welt, preise, kost_pct, coins, ts, log, hebel=1.0):
     """Bringt ein Konto auf den Stand der heutigen Signale."""
     if sid == "fund":
         f = 1 / (1 + 1 / S.FUNDING["hebel"])
@@ -108,7 +152,11 @@ def tagesschritt_konto(sid, k, welt, preise, kost_pct, coins, ts, log):
             continue
         drin = k["pos"].get(coin, 0.0) > 0
         if sig > 0 and not drin:
-            kauf(k, coin, slot, preis, kost_pct, ts, sid, log)
+            lw = S.wirk_hebel(coin, hebel) if sid != "bh" else 1.0
+            if lw > 1.0:
+                kauf_hebel(k, coin, slot, lw, preis, ts, sid, log)
+            else:
+                kauf(k, coin, slot, preis, kost_pct, ts, sid, log)
         elif sig <= 0 and drin:
             verkauf(k, coin, preis, kost_pct, ts, sid, log)
 
@@ -147,6 +195,7 @@ def berechne_gewichte(labor, live, cfg):
     cap = cfg["invest_max_pro_strategie_prozent"] / 100
     fcap = cfg["invest_funding_max_prozent"] / 100
     min_tage = cfg["invest_min_live_tage"]
+    wunsch = float(cfg.get("invest_hebel", 1.0) or 1.0)
     zeilen = {z["id"]: z for z in (labor or {}).get("zeilen", [])}
     details = []
     for sid in SIDS_INVESTING:
@@ -170,6 +219,17 @@ def berechne_gewichte(labor, live, cfg):
                 d["gruende"].append(f"Live-Test: {lv['pnl']:.1f} % nach {lv['tage']:.0f} Tagen (im Minus)")
         d["ok"] = not d["gruende"]
         d["score"] = max(z.get("score") or 0.0, 0.0) if sid != "fund" else 0.0
+        d["hebel_wunsch"], d["hebel"] = wunsch, 1.0
+        if d["ok"] and sid != "fund" and wunsch > 1:
+            if cfg.get("invest_hebel_ohne_freigabe"):
+                d["hebel"] = wunsch
+                d["hebel_hinweis"] = "Ohne Freigabe: Hebel gilt wie gewünscht (eigene Verantwortung)."
+            else:
+                frei = [t["hebel"] for t in z.get("hebel_tabelle", []) if t["frei"] and t["hebel"] <= wunsch]
+                d["hebel"] = float(max(frei)) if frei else 1.0
+                if d["hebel"] < wunsch:
+                    d["hebel_hinweis"] = (f"Im Backtest ohne Liquidation und stabil nur bis {d['hebel']:g}x; "
+                                          f"darüber nicht freigegeben.")
         details.append(d)
     fund_ok = any(d["id"] == "fund" and d["ok"] for d in details)
     fshare = fcap if fund_ok else 0.0
@@ -233,6 +293,8 @@ class Engine:
         return res
 
     def tick(self):
+        if time.time() > getattr(self, "_maxh_naechster", 0):        # Maximalhebel je Coin von Hyperliquid
+            self._maxh_naechster = time.time() + (86400 if S.lade_max_hebel() else 600)
         try:
             neu = S.hl_mids()
             with self.lock:
@@ -249,7 +311,25 @@ class Engine:
             self._tagesschritt(faellig)
         with self.lock:
             for n in module:
+                self._liquidationen(n)
                 self._probe(n)
+
+    def _liquidationen(self, name):
+        z = self.testing if name == "testing" else self.investing
+        log, ts = [], int(time.time())
+        for sid, k in z["konten"].items():
+            pruefe_liquidation(k, self.preise, ts, sid, log)
+        if not log:
+            return
+        z.setdefault("trades", []).extend(log)
+        z["trades"] = z["trades"][-MAX_TRADES:]
+        for e in log:
+            self.log(f"{name.upper()}: {NAMEN.get(e['konto'], e['konto'])} {e['aktion']} {e['coin']}")
+        if name == "investing":           # die Boerse hat die echte Position ebenfalls geschlossen: Ist-Stand angleichen
+            _, _, zielh = self._ziele()
+            for c in list(z.setdefault("ist_hebel", {})):
+                z["ist_hebel"][c] = min(z["ist_hebel"][c], zielh.get(c, {}).get("einheiten", 0.0))
+        self._speichern(name)
 
     def _probe(self, name):
         z = self.testing if name == "testing" else self.investing
@@ -323,9 +403,11 @@ class Engine:
                 fts[coin] = max(fts.get(coin, 0), eintraege[-1][0])
         for k in z["konten"].values():
             funding_gutschrift(k, summen)
+            hebel_funding(k, summen, self.preise)
         # 2. Handeln
         for sid, k in z["konten"].items():
-            tagesschritt_konto(sid, k, welt, self.preise, kost, z["coins"], ts, log)
+            lv = cfg["hebel"] if name == "testing" else k.get("L", 1.0)
+            tagesschritt_konto(sid, k, welt, self.preise, kost, z["coins"], ts, log, lv if sid not in ("fund",) else 1.0)
         z["letzter_tag"] = heute_utc()
         z["preise"] = dict(self.preise)
         z.setdefault("trades", []).extend(log)
@@ -385,8 +467,10 @@ class Engine:
             for sid in SIDS_TESTING:
                 k = z["konten"][sid]
                 w = konto_wert(k, preise)
-                pos = [f"{c} {u:.4g}" for c, u in k["pos"].items()] + [f"{c} Hedge {n:,.0f} $" for c, n in k["fund"].items()]
-                zeilen.append({"id": sid, "name": NAMEN[sid], "wert": w, "pnl": (w / z["start_kapital"] - 1) * 100,
+                pos = [f"{c} {u:.4g}" + (f" ({k['hebel'][c]['L']:g}x, Liq. {k['hebel'][c]['liq']:,.2f})" if c in k.get("hebel", {}) else "")
+                       for c, u in k["pos"].items()] + [f"{c} Hedge {n:,.0f} $" for c, n in k["fund"].items()]
+                zeilen.append({"id": sid, "name": NAMEN[sid], "liquidiert": k.get("liquidiert", 0),
+                               "wert": w, "pnl": (w / z["start_kapital"] - 1) * 100,
                                "pos": ", ".join(pos) or "Cash", "trades": k["trades"], "gebuehren": k["gebuehren"],
                                "signal": ", ".join(signal_heute.get(sid, [])) or "–"})
             v = z.get("verlauf", [])
@@ -398,6 +482,17 @@ class Engine:
                        x=[p[0] for p in v], kurven={NAMEN[sid]: [p[1].get(sid) for p in v] for sid in SIDS_TESTING},
                        trades=[{**t, "konto": NAMEN.get(t["konto"], t["konto"])} for t in z.get("trades", [])[-25:][::-1]])
             return out
+
+    def markierungen(self, coin):
+        """Trades des Bots in diesem Coin (Testing und Investing) als Marker fuer den Chart."""
+        res = []
+        with self.lock:
+            for modul, z in (("Testing", self.testing), ("Investing", self.investing)):
+                for t in (z or {}).get("trades", []):
+                    if t.get("coin") == coin:
+                        res.append({"t": t["t"], "aktion": t["aktion"], "konto": NAMEN.get(t["konto"], t["konto"]),
+                                    "preis": t.get("preis"), "modul": modul})
+        return res[-200:]
 
     def live_urteil(self):
         """Live-Ergebnis je Strategie fuer die Freigabe-Regeln."""
@@ -428,6 +523,7 @@ class Engine:
             for d in details:
                 if d["gewicht"] > 0:
                     k = z["konten"].setdefault(d["id"], neues_konto(0.0))
+                    k["L"] = d.get("hebel", 1.0)
                     teil = gesamt * d["gewicht"]
                     k["cash"] += teil
                     k["eingezahlt"] += teil
@@ -443,7 +539,14 @@ class Engine:
             z = self.investing
             if not z:
                 return
-            ziel, zielf = self._ziele()
+            ziel, zielf, zielh = self._ziele()
+            ih = z.setdefault("ist_hebel", {})
+            for c, h in zielh.items():
+                if coin in (None, "perp:" + c):
+                    ih[c] = h["einheiten"]
+            for c in list(ih):
+                if c not in zielh and coin in (None, "perp:" + c):
+                    ih.pop(c)
             for c, u in ziel.items():
                 if coin in (None, c):
                     z["ist"][c] = u
@@ -459,13 +562,23 @@ class Engine:
             self._speichern("investing")
 
     def _ziele(self):
-        ziel, zielf = {}, {}
+        """Soll-Stand: Spot-Einheiten, Funding-Hedges und Hebel-Positionen (Perp-Long) je Coin."""
+        ziel, zielf, zielh = {}, {}, {}
         for k in self.investing["konten"].values():
             for c, u in k["pos"].items():
-                ziel[c] = ziel.get(c, 0.0) + u
+                h = k.get("hebel", {}).get(c)
+                if h:
+                    e = zielh.setdefault(c, {"einheiten": 0.0, "margin": 0.0, "nominal": 0.0, "liq": 0.0, "L": 0.0})
+                    e["einheiten"] += u
+                    e["margin"] += h["M"]
+                    e["nominal"] += h["N"]
+                    e["liq"] = h["liq"] if not e["liq"] else max(e["liq"], h["liq"])     # nahester Wert (hoechster Liq.-Preis)
+                    e["L"] = max(e["L"], h["L"])
+                else:
+                    ziel[c] = ziel.get(c, 0.0) + u
             for c, n in k["fund"].items():
                 zielf[c] = zielf.get(c, 0.0) + n
-        return ziel, zielf
+        return ziel, zielf, zielh
 
     def status_investing(self, cfg, labor):
         with self.lock:
@@ -486,11 +599,14 @@ class Engine:
                     w = konto_wert(k, preise)
                     konten.append({"name": NAMEN[sid], "eingezahlt": k["eingezahlt"], "wert": w,
                                    "pnl": (w / k["eingezahlt"] - 1) * 100 if k["eingezahlt"] else 0.0, "gebuehren": k["gebuehren"],
-                                   "pos": ", ".join([f"{c} {u:.4g}" for c, u in k["pos"].items()]
+                                   "hebel": k.get("L", 1.0), "liquidiert": k.get("liquidiert", 0),
+                                   "pos": ", ".join([f"{c} {u:.4g}" + (f" ({k['hebel'][c]['L']:g}x)" if c in k.get("hebel", {}) else "")
+                                                     for c, u in k["pos"].items()]
                                                     + [f"{c} Hedge {n:,.0f} $" for c, n in k["fund"].items()]) or "Cash"})
             gesamt_ein = sum(k["eingezahlt"] for k in z["konten"].values()) + z["reserve"]
             gesamt_w = sum(konto_wert(k, preise) for k in z["konten"].values()) + z["reserve"]
-            ziel, zielf = self._ziele()
+            ziel, zielf, zielh = self._ziele()
+            ih = z.get("ist_hebel", {})
             auftraege = []
             for c in sorted(set(ziel) | set(z["ist"])):
                 diff, p = ziel.get(c, 0.0) - z["ist"].get(c, 0.0), preise.get(c, 0.0)
@@ -498,6 +614,19 @@ class Engine:
                     auftraege.append({"id": c, "text": f"{'KAUFEN' if diff > 0 else 'VERKAUFEN'} {abs(diff):.5g} {c} (ca. {abs(diff * p):,.0f} $)",
                                       "usd": abs(diff * p), "gebuehr": abs(diff * p) * kost / 100,
                                       "gebuehr_phantom": abs(diff * p) * S.KOSTENMODELLE["phantom_swap"]["fee"] / 100})
+            for c in sorted(set(zielh) | set(ih)):
+                h = zielh.get(c)
+                diff, p = (h["einheiten"] if h else 0.0) - ih.get(c, 0.0), preise.get(c, 0.0)
+                if abs(diff * p) >= MIN_AUFTRAG_USD:
+                    if h:
+                        zusatz = (f" · Hebel {h['L']:g}x · Einsatz (Margin) gesamt {h['margin']:,.0f} $ · "
+                                  f"Liquidation ab ca. {h['liq']:,.2f} $")
+                    else:
+                        zusatz = ""
+                    auftraege.append({"id": "perp:" + c,
+                                      "text": f"PERP-LONG {c}: {'ERÖFFNEN/AUFSTOCKEN' if diff > 0 else 'VERKLEINERN/SCHLIESSEN'} um {abs(diff):.5g} {c} "
+                                              f"(ca. {abs(diff * p):,.0f} $ Positionsgröße){zusatz}",
+                                      "usd": abs(diff * p), "gebuehr": abs(diff * p) * PERP_KOST_PCT / 100, "gebuehr_phantom": None})
             for c in sorted(set(zielf) | set(z["ist_fund"])):
                 diff = zielf.get(c, 0.0) - z["ist_fund"].get(c, 0.0)
                 if abs(diff) >= MIN_AUFTRAG_USD:
@@ -507,5 +636,7 @@ class Engine:
             out.update(konten=konten, eingezahlt=gesamt_ein, wert=gesamt_w, auftraege=auftraege, letzte_einzahlung=letzte,
                        kostenmodell=S.KOSTENMODELLE[z["kostenmodell"]]["name"],
                        ziel={c: {"einheiten": u, "usd": u * preise.get(c, 0.0)} for c, u in ziel.items()},
+                       ist_hebel={c: {"einheiten": u} for c, u in ih.items()},
+                       ziel_hebel={c: {**h, "usd": h["einheiten"] * preise.get(c, 0.0)} for c, h in zielh.items()},
                        ist={c: {"einheiten": u} for c, u in z["ist"].items()}, letzter_tag=z["letzter_tag"])
             return out
