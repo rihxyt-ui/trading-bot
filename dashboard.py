@@ -679,6 +679,7 @@ nav button,.btn{padding:9px 14px;border-radius:10px;border:1px solid var(--bd);b
 nav button.on,.btn.p{background:var(--ac);border-color:var(--ac);color:#fff}.btn.d{border-color:var(--bad);color:var(--bad)}
 .card{background:var(--c);border:1px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:12px;overflow-x:auto}
 .k{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+#pnl-out td:not(:first-child),#pnl-out th{white-space:nowrap;font-size:13px}
 .k div{background:var(--bg);border-radius:10px;padding:10px}.k span{display:block;font-size:12px;color:var(--mu)}.k b{font-size:17px}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--bd);font-size:14px}th{color:var(--mu);font-weight:600}
 .g{color:var(--ok)}.r{color:var(--bad)}.mu{color:var(--mu);font-size:13px}
@@ -708,6 +709,8 @@ body::before{content:"";position:fixed;inset:0;border:5px solid var(--modus);poi
     <button class="btn" onclick="load('uebersicht')">Aktualisieren</button></div>
     <pre id="konsole">Noch keine Aktion ausgeführt.</pre></div>
 </section>
+
+<section class="sec" id="s-pnl"><div id="pnl-out"><div class="card">Lade …</div></div></section>
 
 <section class="sec" id="s-charts">
   <div class="card"><b>Charts</b> <span class="mu">live von Hyperliquid, alle Perp-Märkte. Ziehen verschiebt, Mausrad oder zwei Finger zoomen, Maus oder Finger drauf zeigt die Werte.</span>
@@ -831,7 +834,7 @@ const pc=n=>`<span class="${n>=0?"g":"r"}">${n>=0?"+":""}${num(n)} %</span>`;
 async function api(p,b){const r=await fetch(p,b?{method:"POST",headers:{"Content-Type":"application/json","X-Token":T},body:JSON.stringify(b)}:{});
   if(r.status===401){location.href="/login";throw new Error("Bitte neu anmelden.")}
   const j=await r.json();if(!r.ok||j.fehler)throw new Error(j.fehler||"Fehler");return j}
-const tabs=[["live","Live-Test","testing"],["labor","Strategie-Labor","testing"],["uebersicht","ETF-Bot (Alpaca)","testing"],["risiko","ETF Einsatz &amp; Risiko","testing"],["signale","ETF Signale","testing"],["backtest","ETF Backtest","testing"],["plan","Plan &amp; Einzahlung","investing"],["auftraege","Positionen &amp; Aufträge","investing"],["charts","Charts","both"],["einstellungen","Einstellungen","both"],["protokoll","Protokoll","both"]];
+const tabs=[["live","Live-Test","testing"],["labor","Strategie-Labor","testing"],["uebersicht","ETF-Bot (Alpaca)","testing"],["risiko","ETF Einsatz &amp; Risiko","testing"],["signale","ETF Signale","testing"],["backtest","ETF Backtest","testing"],["plan","Plan &amp; Einzahlung","investing"],["auftraege","Positionen &amp; Aufträge","investing"],["pnl","PnL","both"],["charts","Charts","both"],["einstellungen","Einstellungen","both"],["protokoll","Protokoll","both"]];
 let MODUL="testing",AKT="live";try{MODUL=localStorage.getItem("modul")||"testing"}catch(e){}
 function setModul(m){MODUL=m;try{localStorage.setItem("modul",m)}catch(e){}
   document.body.dataset.modul=m;
@@ -841,6 +844,7 @@ function setModul(m){MODUL=m;try{localStorage.setItem("modul",m)}catch(e){}
   show(tabs.some(t=>t[0]===AKT&&(t[2]===m||t[2]==="both"))?AKT:(m==="testing"?"live":"plan"))}
 function show(n){AKT=n;tabs.forEach(t=>{$("s-"+t[0]).classList.toggle("on",t[0]===n);const b=$("b-"+t[0]);if(b)b.classList.toggle("on",t[0]===n)});load(n);kapital()}
 async function load(n){try{
+  if(n==="pnl"){await pnlLaden();return}
   if(n==="uebersicht"){const s=await api("/api/status");
     if(!s.verbunden){$("konto").innerHTML=`<b>Noch nicht verbunden</b><p class="mu">${esc(s.hinweis)}</p><button class="btn p" onclick="show('einstellungen')">Zu den Einstellungen</button>`;$("pos").textContent="–";return}
     $("konto").className="card"+(s.pausiert?" warn":"");
@@ -999,6 +1003,30 @@ function chPtr(){const cv=$("ch-cv");if(cv.dataset.ok)return;cv.dataset.ok=1;
   cv.addEventListener("pointerup",ende);cv.addEventListener("pointercancel",ende);cv.addEventListener("pointerleave",()=>{CH.hover=null;chZeichnen()});
   cv.addEventListener("wheel",e=>{e.preventDefault();const p=pos(e);chZoom(e.deltaY<0?1.15:1/1.15,Math.max(0,Math.min(1,(p.x-6)/(cv.clientWidth-54))))},{passive:false});
   window.addEventListener("resize",()=>{if(AKT==="charts")chZeichnen()})}
+const pn=n=>n==null?"–":`<span class="${n>=0?"g":"r"}">${n>=0?"+":"−"}${usd(Math.abs(n))}</span>`;
+async function pnlLaden(){const inv=MODUL==="investing";const s=await api(inv?"/api/investing":"/api/testing");
+  if(!s.vorhanden||!s.pnl){$("pnl-out").innerHTML=`<div class="card">${inv?"Es ist noch keine Einzahlung gebucht. Unter „Plan &amp; Einzahlung“ kannst du eine buchen.":"Der Live-Test ist noch nicht gestartet."}</div>`;return}
+  const P=s.pnl,Z=[...P.zeilen].sort((a,b)=>b.pnl_usd-a.pnl_usd),col={};P.zeilen.forEach((z,i)=>col[z.name]=FARBEN[i%FARBEN.length]);
+  let kopf="";
+  if(P.gesamt){const g=P.gesamt;kopf=`<div class="card"><b>Gesamt</b> <span class="mu">alle Konten zusammen, Einzahlungen sind herausgerechnet</span><div class="k" style="margin-top:8px">
+    <div><span>Gewinn/Verlust</span><b>${pn(g.pnl_usd)}</b></div><div><span>in Prozent</span><b>${pc(g.pnl_pct)}</b></div>
+    <div><span>Letzte 24 Std.</span><b>${pn(g.h24)}</b></div><div><span>Letzte 7 Tage</span><b>${pn(g.d7)}</b></div>
+    <div><span>Eingezahlt</span><b>${usd(g.einsatz)}</b></div><div><span>Aktueller Wert</span><b>${usd(g.wert)}</b></div>
+    <div><span>Realisiert</span><b>${pn(g.real)}</b></div><div><span>Gebühren bisher</span><b>${usd(g.gebuehren)}</b></div></div></div>`}
+  else{const b=Z[0],w=Z[Z.length-1];kopf=`<div class="card"><b>Testlauf</b> <span class="mu">${usd(s.start_kapital)} Startkapital je Strategie, seit ${num(s.tage,1)} Tagen</span><div class="k" style="margin-top:8px">
+    <div><span>Beste Strategie</span><b>${esc(b.name)}<br>${pn(b.pnl_usd)}</b></div><div><span>Schwächste</span><b>${esc(w.name)}<br>${pn(w.pnl_usd)}</b></div></div></div>`}
+  const rows=Z.map(z=>`<tr><td style="color:${col[z.name]}"><b>● ${esc(z.name)}</b></td><td>${pn(z.pnl_usd)}</td><td>${pc(z.pnl_pct)}</td><td>${pn(z.h24)}</td><td>${pn(z.d7)}</td><td>${pn(z.real)}</td><td>${pn(z.offen)}</td><td>${z.geschlossen?`${z.siege}/${z.geschlossen} (${num(z.siege/z.geschlossen*100,0)} %)`:"–"}</td><td>${usd(z.gebuehren)}</td></tr>`).join("");
+  const ks=Object.keys(P.kurven),N=P.x.length;let chart='<p class="mu">Die Kurve füllt sich alle 5 Minuten.</p>';
+  if(N>=2){const all=ks.flatMap(k=>P.kurven[k]).filter(v=>v!=null).concat([0]),lo=Math.min(...all),hi=Math.max(...all),sp=(hi-lo)||1,y0=10+190*(1-(0-lo)/sp);
+    const line=(y,c,w)=>`<polyline fill="none" stroke="${c}" stroke-width="${w}" points="${y.map((v,i)=>v==null?"":(40+350*i/(N-1)).toFixed(1)+","+(10+190*(1-(v-lo)/sp)).toFixed(1)).join(" ")}"/>`;
+    chart=`<svg viewBox="0 0 400 220" style="width:100%"><text x="2" y="14" font-size="8" fill="gray">${usd(hi)}</text><text x="2" y="200" font-size="8" fill="gray">${usd(lo)}</text><line x1="40" x2="390" y1="${y0.toFixed(1)}" y2="${y0.toFixed(1)}" stroke="gray" stroke-dasharray="3 3" stroke-width="0.7"/>${ks.map(k=>line(P.kurven[k],k==="Gesamt"?"#111827":col[k],k==="Gesamt"?2.6:1.6)).join("")}<text x="40" y="215" font-size="9" fill="gray">${zt(P.x[0])}</text><text x="390" y="215" font-size="9" fill="gray" text-anchor="end">${zt(P.x[N-1])}</text></svg><div class="mu">${ks.map(k=>`<span style="color:${k==="Gesamt"?"#111827":col[k]}">● ${esc(k)}</span>`).join(" · ")}</div>`}
+  const T=(s.trades||[]).filter(t=>t.pnl!=null);
+  const tr=T.length?`<table><tr><th>Zeit</th><th>Strategie</th><th>Aktion</th><th>Wert</th><th>Ergebnis</th></tr>${T.map(t=>`<tr><td>${zt(t.t)}</td><td>${esc(t.konto)}</td><td>${esc(t.aktion)}</td><td>${esc(t.coin)}</td><td>${pn(t.pnl)}</td></tr>`).join("")}</table>`:'<p class="mu">Noch keine geschlossene Position seit dem PnL-Update.</p>';
+  const ar=(P.archiv||[]).length?`<div class="card"><b>Frühere Testläufe</b> <span class="mu">Stände, die vor einem Neustart gesichert wurden</span>${P.archiv.map(a=>`<details style="margin-top:6px"><summary>${new Date(a.beendet*1000).toLocaleDateString("de-DE")} · ${num(a.tage,1)} Tage · Start ${usd(a.start_kapital)}</summary><table><tr><th>Strategie</th><th>Wert</th><th>Gewinn/Verlust</th><th>±</th><th>Gebühren</th></tr>${a.zeilen.map(z=>`<tr><td>${esc(z.name)}</td><td>${usd(z.wert)}</td><td>${pn(z.pnl_usd)}</td><td>${pc(z.pnl_pct)}</td><td>${usd(z.gebuehren)}</td></tr>`).join("")}</table></details>`).join("")}</div>`:"";
+  $("pnl-out").innerHTML=`${kopf}<div class="card"><b>Gewinn und Verlust je Strategie</b><div style="overflow-x:auto"><table style="margin-top:8px"><tr><th>Strategie</th><th>Gesamt</th><th>±</th><th>24 Std.</th><th>7 Tage</th><th>Realisiert</th><th>Offen</th><th>Treffer</th><th>Gebühren</th></tr>${rows}</table></div>
+    <p class="mu">„Gesamt“ ist der exakte Unterschied zwischen heutigem Wert und eingesetztem Geld (inklusive Gebühren und Funding). „Realisiert“ und „Offen“ zählen nur Positionen, die seit dem PnL-Update eröffnet wurden; ältere Positionen sind in „Gesamt“ trotzdem enthalten. „Treffer“ = gewonnene von geschlossenen Positionen.</p></div>
+  <div class="card"><b>Verlauf</b> <span class="mu">Gewinn und Verlust in Dollar über die Zeit</span>${chart}</div>
+  <div class="card"><b>Zuletzt geschlossene Positionen</b>${tr}</div>${ar}`}
 async function lvLaden(){lvZeigen(await api("/api/testing"))}
 let ZT=null;function zielSpeichern(){clearTimeout(ZT);ZT=setTimeout(()=>api("/api/einstellungen",{tagesziel_usd:$("lv-ziel").value||0}).catch(()=>{}),600);if(window.LVS)lvZeigen(window.LVS)}
 function lvZeigen(s){window.LVS=s;const zl=+$("lv-ziel").value||0,kap=+$("lv-kap").value||(s.start_kapital||0);
@@ -1021,7 +1049,7 @@ function lvZeigen(s){window.LVS=s;const zl=+$("lv-ziel").value||0,kap=+$("lv-kap
 async function lvAktion(pfad,body){try{await api(pfad,body||{});await lvLaden()}catch(e){$("lv-status").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
 function lvStart(){lvAktion("/api/testing/start",{kapital:$("lv-kap").value})}
 function lvStop(){lvAktion("/api/testing/stop")}
-function lvReset(){if(confirm("Alle virtuellen Konten löschen und mit dem Startkapital neu beginnen?"))lvAktion("/api/testing/reset",{kapital:$("lv-kap").value})}
+function lvReset(){if(confirm("Alle virtuellen Konten neu starten? Der bisherige Stand wird vorher im PnL-Archiv gespeichert."))lvAktion("/api/testing/reset",{kapital:$("lv-kap").value})}
 let IV=null;
 async function ivLaden(){const c=await api("/api/einstellungen");IV=await api("/api/investing");
   if(!$("iv-monat").value)$("iv-monat").value=c.invest_monatlich_usd||"";
@@ -1062,7 +1090,7 @@ async function ivRegeln(){try{await api("/api/einstellungen",{invest_max_pro_str
 async function hgSpeichern(){try{await api("/api/einstellungen",{hintergrund:$("hg").checked});$("msg5").innerHTML='<span class="g">Gespeichert.</span>'}catch(e){$("msg5").innerHTML=`<span class="r">${esc(e.message)}</span>`}}
 async function beenden(){if(!confirm("Programm beenden? Der Live-Test pausiert, bis du es wieder startest."))return;try{await api("/api/beenden",{})}catch(e){}document.body.innerHTML='<main><div class="card"><b>Programm beendet.</b><p class="mu">Du kannst dieses Fenster schließen. Zum Weitermachen startest du das Programm wieder.</p></div></main>'}
 async function ivBest(id){try{await api("/api/investing/bestaetigen",{id:id});await ivLaden()}catch(e){alert(e.message)}}
-setInterval(()=>{if(document.hidden)return;if(AKT==="live")lvLaden().catch(()=>{});if(AKT==="charts")chLaden(false);if(AKT==="plan"||AKT==="auftraege")ivLaden().catch(()=>{})},8000);
+setInterval(()=>{if(document.hidden)return;if(AKT==="live")lvLaden().catch(()=>{});if(AKT==="charts")chLaden(false);if(AKT==="pnl")pnlLaden().catch(()=>{});if(AKT==="plan"||AKT==="auftraege")ivLaden().catch(()=>{})},8000);
 kapital();setInterval(kapital,60000);
 setInterval(()=>fetch("/api/ping").catch(()=>{}),15000);fetch("/api/ping");
 setModul(MODUL);

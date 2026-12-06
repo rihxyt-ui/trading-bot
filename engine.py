@@ -12,6 +12,7 @@ Kurse: Hyperliquid (oeffentlich). Entscheidungen fallen einmal pro Tag nach Tage
 
 import json
 import os
+import shutil
 import threading
 import time
 import traceback
@@ -43,6 +44,25 @@ def konto_wert(k, preise):
     return k["cash"] + sum(u * preise.get(c, 0.0) for c, u in k["pos"].items())
 
 
+# ------------------------------------------------------------------ Gewinn und Verlust (PnL)
+def _realisiert(k, coin, erloes, eintrag):
+    """Bucht den Gewinn/Verlust einer geschlossenen Position (Erloes nach Gebuehr minus Einstandswert).
+    Alte Positionen ohne gemerkten Einstand (vor dem PnL-Update eroeffnet) werden nicht verfaelscht: sie bekommen kein Trade-PnL."""
+    basis = k.setdefault("basis", {}).pop(coin, None)
+    if basis is None:
+        return False
+    pnl = erloes - basis
+    k["real"] = k.get("real", 0.0) + pnl
+    k["siege" if pnl >= 0 else "verluste"] = k.get("siege" if pnl >= 0 else "verluste", 0) + 1
+    eintrag["pnl"] = round(pnl, 2)
+    return True
+
+
+def offener_pnl(k, preise):
+    """Nicht realisierter Gewinn/Verlust der offenen Positionen, soweit der Einstand bekannt ist."""
+    return sum(u * preise.get(c, 0.0) - k["basis"][c] for c, u in k["pos"].items() if c in k.get("basis", {}))
+
+
 # ------------------------------------------------------------------ Handel im Konto (virtuell)
 def kauf(k, coin, wert, preis, kost_pct, ts, sid, log):
     wert = min(wert, k["cash"])
@@ -51,6 +71,8 @@ def kauf(k, coin, wert, preis, kost_pct, ts, sid, log):
     fee = wert * kost_pct / 100
     k["cash"] -= wert
     k["pos"][coin] = k["pos"].get(coin, 0.0) + (wert - fee) / preis
+    basis = k.setdefault("basis", {})
+    basis[coin] = basis.get(coin, 0.0) + wert
     k["gebuehren"] += fee
     k["trades"] += 1
     log.append({"t": ts, "konto": sid, "aktion": "KAUF", "coin": coin, "usd": round(wert, 2), "preis": preis})
@@ -68,8 +90,10 @@ def verkauf(k, coin, preis, kost_pct, ts, sid, log):
     k["cash"] += brutto - fee
     k["gebuehren"] += fee
     k["trades"] += 1
-    log.append({"t": ts, "konto": sid, "aktion": "VERKAUF" + (f" {h['L']:g}x" if h else ""), "coin": coin,
-                "usd": round(brutto, 2), "preis": preis})
+    eintrag = {"t": ts, "konto": sid, "aktion": "VERKAUF" + (f" {h['L']:g}x" if h else ""), "coin": coin,
+               "usd": round(brutto, 2), "preis": preis}
+    _realisiert(k, coin, brutto - fee, eintrag)
+    log.append(eintrag)
 
 
 def kauf_hebel(k, coin, margin, hebel, preis, ts, sid, log):
@@ -80,6 +104,8 @@ def kauf_hebel(k, coin, margin, hebel, preis, ts, sid, log):
     fee = notional * PERP_KOST_PCT / 100
     k["cash"] -= notional
     k["pos"][coin] = k["pos"].get(coin, 0.0) + (notional - fee) / preis
+    basis = k.setdefault("basis", {})
+    basis[coin] = basis.get(coin, 0.0) + notional
     k.setdefault("hebel", {})[coin] = {"L": hebel, "N": notional, "M": margin, "p0": preis,
                                        "liq": S.liq_preis(preis, hebel, coin)}
     k["gebuehren"] += fee
@@ -104,8 +130,13 @@ def pruefe_liquidation(k, preise, ts, sid, log):
             k["hebel"].pop(coin, None)
             k["cash"] += h["N"] - h["M"]
             k["liquidiert"] = k.get("liquidiert", 0) + 1
-            log.append({"t": ts, "konto": sid, "aktion": f"LIQUIDIERT {h['L']:g}x", "coin": coin,
-                        "usd": round(h["N"], 2), "preis": p})
+            eintrag = {"t": ts, "konto": sid, "aktion": f"LIQUIDIERT {h['L']:g}x", "coin": coin,
+                       "usd": round(h["N"], 2), "preis": p}
+            if not _realisiert(k, coin, h["N"] - h["M"], eintrag):
+                eintrag["pnl"] = round(-h["M"], 2)
+                k["real"] = k.get("real", 0.0) - h["M"]
+                k["verluste"] = k.get("verluste", 0) + 1
+            log.append(eintrag)
             res.append(coin)
     return res
 
@@ -249,6 +280,7 @@ class Engine:
         self.f_test, self.f_inv = ordner / "testing_zustand.json", ordner / "investing_zustand.json"
         self.f_fund = ordner / "funding_cache.json"
         self.lock = threading.RLock()
+        self._sicherung()
         self.testing, self.investing = self._lade(self.f_test), self._lade(self.f_inv)
         self.preise, self.preise_ts, self.preis_fehler = {}, 0.0, None
         self.welt, self.welt_coins, self.status_text, self.fehler = None, [], "", None
@@ -256,6 +288,16 @@ class Engine:
         self.letzte_probe = {"testing": 0.0, "investing": 0.0}
 
     # ---- Speicher
+    def _sicherung(self):
+        """Einmalige Sicherungskopie der Konten vor der ersten Nutzung der PnL-Version (wird nie ueberschrieben)."""
+        for pfad in (self.f_test, self.f_inv):
+            ziel = pfad.with_name(pfad.stem + ".vor_pnl.json")
+            try:
+                if pfad.exists() and not ziel.exists():
+                    shutil.copy2(pfad, ziel)
+            except OSError as e:
+                self.log(f"HINWEIS: Sicherung von {pfad.name} nicht moeglich: {e}")
+
     @staticmethod
     def _lade(pfad):
         try:
@@ -430,8 +472,39 @@ class Engine:
                 self.testing["laeuft"] = False
                 self._speichern("testing")
 
+    def _archivieren(self):
+        """Haengt den Endstand des Testlaufs an pnl_archiv.json an, damit bisherige Ergebnisse nach einem Reset erhalten bleiben."""
+        z = self.testing
+        if not (z and z.get("konten")):
+            return
+        preise = {**z.get("preise", {}), **self.preise}
+        zeilen = []
+        for sid in SIDS_TESTING:
+            k = z["konten"].get(sid)
+            if k:
+                w = konto_wert(k, preise)
+                zeilen.append({"name": NAMEN[sid], "wert": round(w, 2), "pnl_usd": round(w - z["start_kapital"], 2),
+                               "pnl_pct": round((w / z["start_kapital"] - 1) * 100, 2), "gebuehren": round(k["gebuehren"], 2),
+                               "trades": k["trades"], "liquidiert": k.get("liquidiert", 0)})
+        pfad = self.ordner / "pnl_archiv.json"
+        try:
+            liste = json.loads(pfad.read_text(encoding="utf-8"))
+        except Exception:
+            liste = []
+        liste.append({"beendet": int(time.time()), "gestartet": z.get("gestartet"), "start_kapital": z["start_kapital"],
+                      "tage": round((time.time() - z.get("gestartet", time.time())) / 86400, 2), "zeilen": zeilen})
+        tmp = pfad.with_suffix(".tmp")
+        tmp.write_text(json.dumps(liste), encoding="utf-8")
+        os.replace(tmp, pfad)
+
     def testing_reset(self, kapital, cfg):
         with self.lock:
+            if kapital <= 0:
+                raise ValueError("Startkapital muss größer als 0 sein.")
+            try:
+                self._archivieren()
+            except Exception as e:
+                raise ValueError(f"Der bisherige Stand konnte nicht ins PnL-Archiv gespeichert werden, deshalb wurde nichts gelöscht: {e}")
             self._neu_testing(kapital, cfg)
             self._speichern("testing")
 
@@ -480,8 +553,68 @@ class Engine:
                        zeilen=zeilen, tage=(time.time() - z["gestartet"]) / 86400, coins=z["coins"],
                        kostenmodell=S.KOSTENMODELLE[z["kostenmodell"]]["name"],
                        x=[p[0] for p in v], kurven={NAMEN[sid]: [p[1].get(sid) for p in v] for sid in SIDS_TESTING},
-                       trades=[{**t, "konto": NAMEN.get(t["konto"], t["konto"])} for t in z.get("trades", [])[-25:][::-1]])
+                       trades=[{**t, "konto": NAMEN.get(t["konto"], t["konto"])} for t in z.get("trades", [])[-25:][::-1]],
+                       pnl=self._pnl("testing", z, preise))
             return out
+
+    def _pnl(self, name, z, preise):
+        """Gewinn und Verlust je Konto, 24h/7-Tage-Veraenderung und Kurven. Rechnet nur aus vorhandenen Daten (aendert nichts)."""
+        inv = name == "investing"
+        sids = SIDS_INVESTING if inv else SIDS_TESTING
+        jetzt = time.time()
+        verlauf = z.get("verlauf", [])
+        ein = z.get("einzahlungen", [])
+
+        def einlagen(sid, t):
+            return sum(e.get("verteilt", {}).get(sid, 0.0) for e in ein if e["t"] <= t)
+
+        def veraenderung(sid, w, einsatz, sek):
+            t0 = jetzt - sek
+            if not verlauf or verlauf[0][0] > t0:
+                return w - einsatz                       # Konto juenger als der Zeitraum: seit Start
+            for t, wd in verlauf:
+                if t >= t0 and wd.get(sid) is not None:
+                    return (w - wd[sid]) - ((einlagen(sid, jetzt) - einlagen(sid, t)) if inv else 0.0)
+            return None
+
+        zeilen = []
+        for sid in sids:
+            k = z["konten"].get(sid)
+            if not k:
+                continue
+            w = konto_wert(k, preise)
+            einsatz = k["eingezahlt"] if inv else z["start_kapital"]
+            real, offen = k.get("real", 0.0), offener_pnl(k, preise)
+            n = k.get("siege", 0) + k.get("verluste", 0)
+            zeilen.append({"id": sid, "name": NAMEN[sid], "wert": w, "einsatz": einsatz, "pnl_usd": w - einsatz,
+                           "pnl_pct": (w / einsatz - 1) * 100 if einsatz else 0.0,
+                           "h24": veraenderung(sid, w, einsatz, 86400), "d7": veraenderung(sid, w, einsatz, 7 * 86400),
+                           "real": real, "offen": offen, "gebuehren": k["gebuehren"], "trades": k["trades"],
+                           "geschlossen": n, "siege": k.get("siege", 0), "verluste": k.get("verluste", 0),
+                           "liquidiert": k.get("liquidiert", 0)})
+        out = {"zeilen": zeilen}
+        if inv and zeilen:
+            ein_sum, w_sum = sum(r["einsatz"] for r in zeilen), sum(r["wert"] for r in zeilen)
+            out["gesamt"] = {"einsatz": ein_sum, "wert": w_sum, "pnl_usd": w_sum - ein_sum,
+                             "pnl_pct": (w_sum / ein_sum - 1) * 100 if ein_sum else 0.0,
+                             "h24": sum(r["h24"] or 0.0 for r in zeilen), "d7": sum(r["d7"] or 0.0 for r in zeilen),
+                             "real": sum(r["real"] for r in zeilen), "gebuehren": sum(r["gebuehren"] for r in zeilen)}
+        schritt = max(1, len(verlauf) // 300)
+        v = verlauf[::schritt]
+        out["x"] = [p[0] for p in v]
+
+        def kurve(sid):
+            return [(p[1][sid] - (einlagen(sid, p[0]) if inv else z["start_kapital"])) if p[1].get(sid) is not None else None for p in v]
+        out["kurven"] = {NAMEN[sid]: kurve(sid) for sid in sids if sid in z["konten"]}
+        if inv and out["kurven"]:
+            reihen = list(out["kurven"].values())
+            out["kurven"] = {"Gesamt": [sum(r[i] or 0.0 for r in reihen) for i in range(len(v))], **out["kurven"]}
+        if not inv:
+            try:
+                out["archiv"] = json.loads((self.ordner / "pnl_archiv.json").read_text(encoding="utf-8"))[::-1]
+            except Exception:
+                out["archiv"] = []
+        return out
 
     def markierungen(self, coin):
         """Trades des Bots in diesem Coin (Testing und Investing) als Marker fuer den Chart."""
@@ -638,5 +771,6 @@ class Engine:
                        ziel={c: {"einheiten": u, "usd": u * preise.get(c, 0.0)} for c, u in ziel.items()},
                        ist_hebel={c: {"einheiten": u} for c, u in ih.items()},
                        ziel_hebel={c: {**h, "usd": h["einheiten"] * preise.get(c, 0.0)} for c, h in zielh.items()},
-                       ist={c: {"einheiten": u} for c, u in z["ist"].items()}, letzter_tag=z["letzter_tag"])
+                       ist={c: {"einheiten": u} for c, u in z["ist"].items()}, letzter_tag=z["letzter_tag"],
+                       pnl=self._pnl("investing", z, preise))
             return out
