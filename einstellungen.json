@@ -1,0 +1,12 @@
+{
+  "universum": ["SPY", "EFA", "EEM", "IEF", "GLD", "VNQ"],
+  "trend_tage": 200,
+  "max_investiert_prozent": 95,
+  "gebuehr_prozent": 0.1,
+  "backtest_start": "2005-01-01",
+
+  "tagesverlust_stopp_prozent": 3,
+  "max_drawdown_stopp_prozent": 15,
+  "min_order_usd": 10,
+  "toleranz_prozent": 2
+}
